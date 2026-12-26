@@ -2,8 +2,11 @@ import express from 'express';
 import compression from 'compression';
 import path from 'node:path';
 import fs from 'node:fs';
+import os from 'node:os';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import ffmpegPath from 'ffmpeg-static';
 import { initializeApp, getApps } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore, FieldValue } from 'firebase-admin/firestore';
@@ -615,70 +618,419 @@ app.post('/api/submissions', requireAuth, async (req, res) => {
   }
 });
 
-// 5b. Permanent Cloud Video Uploads (Chunked Binary Storage + iPhone Safari HTTP 206 Streaming)
-const VIDEO_CHUNK_SIZE = 750_000;
-const MAX_VIDEO_BYTES = 15 * 1024 * 1024;
+// 5b. Resumable Video Uploads (up to 100 MB) + Backend FFmpeg H.264/AAC Conversion + HTTP 206 Streaming
+const UPLOAD_CHUNK_SIZE = 700_000; // 700 KB resumable raw chunks
+const FINAL_CHUNK_SIZE = 750_000; // 750 KB permanent compressed H.264 MP4 chunks
+const MAX_RAW_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MB max upload
+const MAX_FINAL_VIDEO_BYTES = 15 * 1024 * 1024; // 15 MB compressed cloud target
 const ALLOWED_VIDEO_MIMES = new Set(['video/mp4', 'video/quicktime']);
 
 function hasIsoBaseMediaHeader(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 12) return false;
-  // MP4 and MOV (QuickTime) ISO Base Media files carry 'ftyp', 'moov', 'mdat', or 'wide' atom signatures
   const headerSlice = buf.subarray(0, Math.min(buf.length, 64)).toString('latin1');
-  return headerSlice.includes('ftyp') || headerSlice.includes('moov') || headerSlice.includes('mdat') || headerSlice.includes('wide');
+  return (
+    headerSlice.includes('ftyp') ||
+    headerSlice.includes('moov') ||
+    headerSlice.includes('mdat') ||
+    headerSlice.includes('wide')
+  );
+}
+
+function parseClockToSeconds(clockStr) {
+  const m = String(clockStr || '').match(/(\d+):(\d+):(\d+(?:\.\d+)?)/);
+  if (!m) return 0;
+  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+}
+
+function runFfmpeg(args, { timeoutMs = 180_000, onTimeSec } = {}) {
+  return new Promise((resolve, reject) => {
+    const bin = ffmpegPath || 'ffmpeg';
+    const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderrText = '';
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGKILL');
+      reject(new Error('Video processing timed out on server.'));
+    }, timeoutMs);
+
+    child.stderr.on('data', (chunk) => {
+      const s = chunk.toString('utf8');
+      if (stderrText.length < 16_000) stderrText += s;
+      else stderrText = stderrText.slice(-8000) + s;
+      if (onTimeSec) {
+        const matches = s.match(/time=(\d+:\d+:\d+(?:\.\d+)?)/g);
+        if (matches && matches.length > 0) {
+          const last = matches[matches.length - 1].replace('time=', '');
+          onTimeSec(parseClockToSeconds(last));
+        }
+      }
+    });
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, stderr: stderrText });
+    });
+  });
+}
+
+async function probeVideoWithFfmpeg(inputPath) {
+  // ffmpeg -i <input> exits non-zero when no output is given, printing stream metadata to stderr
+  const { stderr } = await runFfmpeg(['-hide_banner', '-i', inputPath], { timeoutMs: 20_000 });
+  const durMatch = stderr.match(/Duration:\s*(\d+:\d+:\d+(?:\.\d+)?)/i);
+  const durationSec = durMatch ? parseClockToSeconds(durMatch[1]) : 0;
+
+  const vMatch = stderr.match(/Stream\s+#\d+:\d+[^:]*:\s*Video:\s*([a-z0-9_]+)/i);
+  const videoCodec = vMatch ? vMatch[1].toLowerCase() : '';
+
+  const aMatch = stderr.match(/Stream\s+#\d+:\d+[^:]*:\s*Audio:\s*([a-z0-9_]+)/i);
+  const audioCodec = aMatch ? aMatch[1].toLowerCase() : '';
+
+  const dimMatch = stderr.match(/Video:[^\n]*?,\s*(\d{2,5})x(\d{2,5})(?:[\s,\[]|$)/i);
+  const width = dimMatch ? Number(dimMatch[1]) : 0;
+  const height = dimMatch ? Number(dimMatch[2]) : 0;
+
+  return { durationSec, videoCodec, audioCodec, width, height };
+}
+
+async function deleteChunkDocs(collectionName, uploadId, count) {
+  const safeCount = Math.min(Math.max(Number(count) || 0, 0), 200);
+  for (let start = 0; start < safeCount; start += 25) {
+    const batch = db.batch();
+    for (let i = start; i < Math.min(safeCount, start + 25); i++) {
+      batch.delete(db.collection(collectionName).doc(`${uploadId}_${i}`));
+    }
+    await batch.commit().catch(() => {});
+  }
+}
+
+// Serialized FIFO queue so only one FFmpeg job runs at a time (keeps Cloud Run 512Mi RAM healthy)
+let videoQueueTail = Promise.resolve();
+function enqueueVideoProcessing(uploadId) {
+  videoQueueTail = videoQueueTail
+    .catch(() => {})
+    .then(() => processUploadedVideoJob(uploadId))
+    .catch((err) => console.error(`Video job ${uploadId} uncaught error:`, err));
+}
+
+async function processUploadedVideoJob(uploadId) {
+  const uploadRef = db.collection('videoUploads').doc(uploadId);
+  const workDir = path.join(os.tmpdir(), `cq-vid-${uploadId}`);
+
+  const updateStatus = async (fields) => {
+    await uploadRef.update({ ...fields, updatedAt: new Date().toISOString() }).catch(() => {});
+  };
+
+  try {
+    const snap = await uploadRef.get();
+    if (!snap.exists) return;
+    const session = snap.data();
+    if (session.status === 'cancelled' || session.status === 'ready') return;
+
+    fs.mkdirSync(workDir, { recursive: true });
+    const ext = session.extension === 'mov' ? 'mov' : 'mp4';
+    const inputPath = path.join(workDir, `input.${ext}`);
+    const outputPath = path.join(workDir, 'output.mp4');
+    const posterPath = path.join(workDir, 'poster.jpg');
+
+    await updateStatus({ processingPct: 8, processingStage: 'Assembling uploaded video...' });
+
+    // Stream raw chunks sequentially to temp file, deleting each temporary raw chunk immediately
+    const ws = fs.createWriteStream(inputPath);
+    let assembledBytes = 0;
+    for (let i = 0; i < session.chunkCount; i++) {
+      const cRef = db.collection('videoRawChunks').doc(`${uploadId}_${i}`);
+      const cSnap = await cRef.get();
+      if (!cSnap.exists) {
+        ws.destroy();
+        throw new Error(`Missing uploaded part ${i + 1} of ${session.chunkCount}. Tap Resume Upload to retry.`);
+      }
+      const raw = cSnap.data().data;
+      const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      assembledBytes += buf.length;
+      if (!ws.write(buf)) {
+        await new Promise((r) => ws.once('drain', r));
+      }
+      await cRef.delete().catch(() => {});
+    }
+    await new Promise((resolve, reject) => {
+      ws.end();
+      ws.on('finish', resolve);
+      ws.on('error', reject);
+    });
+
+    await updateStatus({ processingPct: 16, processingStage: 'Inspecting video codec and duration...' });
+    const probe = await probeVideoWithFfmpeg(inputPath);
+    if (!probe.videoCodec || !Number.isFinite(probe.durationSec) || probe.durationSec <= 0) {
+      throw new Error('Could not read a valid video stream from this file. Please upload a valid MP4 or MOV video.');
+    }
+    if (probe.durationSec < 5) {
+      throw new Error(`Video is ${probe.durationSec.toFixed(1)}s. Minimum allowed length is 5 seconds.`);
+    }
+    if (probe.durationSec > 180.5) {
+      throw new Error(`Video is ${Math.round(probe.durationSec)}s. Maximum allowed length is 3 minutes (180 seconds).`);
+    }
+
+    // Generate crisp compressed JPEG poster thumbnail on backend (works for iPhone HEVC/MOV too!)
+    let posterDataUrl = '';
+    try {
+      const thumbAt = Math.min(1.0, Math.max(0.2, probe.durationSec * 0.12)).toFixed(2);
+      const thumbRes = await runFfmpeg(
+        [
+          '-y',
+          '-ss',
+          thumbAt,
+          '-i',
+          inputPath,
+          '-frames:v',
+          '1',
+          '-vf',
+          "scale='min(540,iw)':-2",
+          '-q:v',
+          '6',
+          posterPath,
+        ],
+        { timeoutMs: 25_000 }
+      );
+      if (thumbRes.code === 0 && fs.existsSync(posterPath)) {
+        const jpgBuf = fs.readFileSync(posterPath);
+        if (jpgBuf.length > 0 && jpgBuf.length <= 130_000) {
+          posterDataUrl = `data:image/jpeg;base64,${jpgBuf.toString('base64')}`;
+        }
+      }
+    } catch {
+      posterDataUrl = '';
+    }
+
+    const alreadyUniversal =
+      probe.videoCodec === 'h264' &&
+      (!probe.audioCodec || probe.audioCodec === 'aac') &&
+      assembledBytes <= 14 * 1024 * 1024 &&
+      Math.max(probe.width || 0, probe.height || 0) <= 1280;
+
+    let transcoded = false;
+
+    if (alreadyUniversal) {
+      await updateStatus({ processingPct: 50, processingStage: 'Optimizing MP4 stream for instant playback...' });
+      const remux = await runFfmpeg(
+        ['-y', '-i', inputPath, '-c', 'copy', '-movflags', '+faststart', outputPath],
+        { timeoutMs: 45_000 }
+      );
+      if (remux.code !== 0 || !fs.existsSync(outputPath) || fs.statSync(outputPath).size < 4000) {
+        // Fallback to clean H.264/AAC encode if remux failed on unusual MOV atoms
+        transcoded = true;
+      }
+    } else {
+      transcoded = true;
+    }
+
+    if (transcoded) {
+      const codecLabel = probe.videoCodec === 'hevc' ? 'iPhone HEVC' : probe.videoCodec.toUpperCase();
+      await updateStatus({
+        processingPct: 22,
+        processingStage: `Converting ${codecLabel} to universal H.264 MP4 + AAC...`,
+      });
+
+      const targetBytes = Math.min(13.2 * 1024 * 1024, Math.max(2.4 * 1024 * 1024, assembledBytes * 0.45));
+      const targetTotalKbps = Math.floor((targetBytes * 8) / (Math.max(5, probe.durationSec) * 1000));
+      const videoMaxKbps = Math.min(1400, Math.max(400, targetTotalKbps - 104));
+
+      let lastPctPush = 0;
+      const encodeArgs = [
+        '-y',
+        '-threads',
+        '1',
+        '-i',
+        inputPath,
+        '-t',
+        '180',
+        '-vf',
+        "scale='min(720,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+        '-c:v',
+        'libx264',
+        '-preset',
+        'ultrafast',
+        '-profile:v',
+        'main',
+        '-level',
+        '3.1',
+        '-pix_fmt',
+        'yuv420p',
+        '-crf',
+        '26',
+        '-maxrate',
+        `${videoMaxKbps}k`,
+        '-bufsize',
+        `${videoMaxKbps * 2}k`,
+        '-c:a',
+        'aac',
+        '-b:a',
+        '96k',
+        '-ac',
+        '2',
+        '-ar',
+        '44100',
+        '-movflags',
+        '+faststart',
+        outputPath,
+      ];
+
+      const enc = await runFfmpeg(encodeArgs, {
+        timeoutMs: 210_000,
+        onTimeSec: (sec) => {
+          const now = Date.now();
+          if (now - lastPctPush < 1100) return;
+          lastPctPush = now;
+          const ratio = Math.min(1, sec / Math.max(1, probe.durationSec));
+          const pct = Math.min(86, 22 + Math.round(ratio * 64));
+          updateStatus({
+            processingPct: pct,
+            processingStage: `Converting ${codecLabel} to H.264 MP4 (${Math.round(ratio * 100)}%)...`,
+          });
+        },
+      });
+
+      if (enc.code !== 0 || !fs.existsSync(outputPath) || fs.statSync(outputPath).size < 4000) {
+        throw new Error('Video conversion failed. Make sure the file is a valid MP4 or MOV video.');
+      }
+    }
+
+    // Immediately free raw input from /tmp RAM before writing final permanent chunks
+    fs.rmSync(inputPath, { force: true });
+
+    let finalSize = fs.statSync(outputPath).size;
+    if (finalSize > MAX_FINAL_VIDEO_BYTES) {
+      // Compact 480p fallback pass so even high-motion 3-minute clips stay under 15 MB
+      const compactPath = path.join(workDir, 'compact.mp4');
+      await updateStatus({ processingPct: 88, processingStage: 'Applying compact bitrate optimization...' });
+      const maxKbps = Math.max(300, Math.floor((12.5 * 1024 * 1024 * 8) / (probe.durationSec * 1000) - 80));
+      const pass2 = await runFfmpeg(
+        [
+          '-y',
+          '-threads',
+          '1',
+          '-i',
+          outputPath,
+          '-vf',
+          "scale='min(540,iw)':'min(960,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-pix_fmt',
+          'yuv420p',
+          '-crf',
+          '29',
+          '-maxrate',
+          `${maxKbps}k`,
+          '-bufsize',
+          `${maxKbps * 2}k`,
+          '-c:a',
+          'aac',
+          '-b:a',
+          '64k',
+          '-movflags',
+          '+faststart',
+          compactPath,
+        ],
+        { timeoutMs: 120_000 }
+      );
+      if (pass2.code === 0 && fs.existsSync(compactPath)) {
+        fs.rmSync(outputPath, { force: true });
+        fs.renameSync(compactPath, outputPath);
+        finalSize = fs.statSync(outputPath).size;
+      }
+    }
+
+    if (finalSize > MAX_FINAL_VIDEO_BYTES) {
+      throw new Error('Compressed video still exceeds 15 MB free storage limit. Please trim to a shorter clip.');
+    }
+
+    // Check if user cancelled mid-processing
+    const latestSnap = await uploadRef.get();
+    if (!latestSnap.exists || latestSnap.data().status === 'cancelled') {
+      return;
+    }
+
+    await updateStatus({ processingPct: 92, processingStage: 'Saving permanent cloud video stream...' });
+
+    const finalChunkCount = Math.ceil(finalSize / FINAL_CHUNK_SIZE);
+    const fd = fs.openSync(outputPath, 'r');
+    try {
+      for (let i = 0; i < finalChunkCount; i++) {
+        const offset = i * FINAL_CHUNK_SIZE;
+        const len = Math.min(FINAL_CHUNK_SIZE, finalSize - offset);
+        const buf = Buffer.allocUnsafe(len);
+        fs.readSync(fd, buf, 0, len, offset);
+        await db.collection('videoChunks').doc(`${uploadId}_${i}`).set({
+          videoId: uploadId,
+          index: i,
+          data: buf,
+          byteLength: len,
+          createdAt: new Date().toISOString(),
+        });
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    await updateStatus({
+      status: 'ready',
+      processingPct: 100,
+      processingStage: 'Ready to publish!',
+      mimeType: 'video/mp4',
+      finalBytes: finalSize,
+      finalChunkCount,
+      finalChunkSize: FINAL_CHUNK_SIZE,
+      durationSec: Number(probe.durationSec.toFixed(1)),
+      posterDataUrl,
+      transcoded,
+      error: '',
+    });
+  } catch (err) {
+    console.error(`Video processing failed for ${uploadId}:`, err);
+    await updateStatus({
+      status: 'failed',
+      error: err instanceof Error ? err.message : 'Video processing failed on server.',
+      processingStage: 'Failed',
+    });
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
 }
 
 app.post('/api/uploads/video/init', requireAuth, async (req, res) => {
   try {
     const uid = req.user.uid;
-    const {
-      challengeId,
-      caption,
-      mimeType,
-      totalBytes,
-      originalBytes = 0,
-      durationSec,
-      posterDataUrl = '',
-      teamId = '',
-    } = req.body || {};
+    const { mimeType = 'video/mp4', extension = 'mp4', totalBytes, durationSec = null } = req.body || {};
 
-    if (typeof challengeId !== 'string' || !challengeId) {
-      return res.status(400).json({ error: 'Please select an active challenge.' });
-    }
-    const cleanCaption = String(caption || '').trim();
-    if (cleanCaption.length < 2 || cleanCaption.length > 280) {
-      return res.status(400).json({ error: 'Caption must be 2 to 280 characters.' });
-    }
     if (!ALLOWED_VIDEO_MIMES.has(mimeType)) {
       return res.status(400).json({ error: 'Only MP4 and MOV video formats are supported.' });
     }
-    const dur = Number(durationSec);
-    if (!Number.isFinite(dur) || dur < 5 || dur > 180) {
-      return res.status(400).json({ error: 'Video duration must be between 5 seconds and 3 minutes (180 seconds).' });
-    }
     const bytes = Number(totalBytes);
-    if (!Number.isFinite(bytes) || bytes < 4_000 || bytes > MAX_VIDEO_BYTES) {
-      return res.status(400).json({ error: 'Compressed video must be under 15 MB.' });
+    if (!Number.isFinite(bytes) || bytes < 4_000 || bytes > MAX_RAW_VIDEO_BYTES) {
+      return res.status(400).json({ error: 'Video must be under 100 MB.' });
     }
-    if (posterDataUrl && !validateDataUrl(posterDataUrl, 180000)) {
-      return res.status(400).json({ error: 'Video thumbnail preview is too large.' });
-    }
-
-    const challengeSnap = await db.collection('challenges').doc(challengeId).get();
-    if (!challengeSnap.exists) return res.status(404).json({ error: 'Challenge not found.' });
-    if (challengeSnap.data().status !== 'active') {
-      return res.status(400).json({ error: 'This challenge is not currently accepting entries.' });
-    }
-
-    let validTeamId = '';
-    if (typeof teamId === 'string' && teamId.trim()) {
-      const tSnap = await db.collection('teams').doc(teamId.trim()).get();
-      if (tSnap.exists && Array.isArray(tSnap.data()?.memberIds) && tSnap.data().memberIds.includes(uid)) {
-        validTeamId = tSnap.id;
+    if (durationSec !== null && durationSec !== undefined) {
+      const dur = Number(durationSec);
+      if (Number.isFinite(dur) && (dur < 5 || dur > 180)) {
+        return res.status(400).json({ error: 'Video duration must be between 5 seconds and 3 minutes.' });
       }
     }
 
-    const chunkCount = Math.ceil(bytes / VIDEO_CHUNK_SIZE);
-    if (chunkCount < 1 || chunkCount > 22) {
+    const chunkCount = Math.ceil(bytes / UPLOAD_CHUNK_SIZE);
+    if (chunkCount < 1 || chunkCount > 155) {
       return res.status(400).json({ error: 'Video exceeds maximum chunk count.' });
     }
 
@@ -686,45 +1038,44 @@ app.post('/api/uploads/video/init', requireAuth, async (req, res) => {
     await uploadRef.set({
       id: uploadRef.id,
       uid,
-      challengeId,
-      caption: cleanCaption,
       mimeType,
+      extension: extension === 'mov' ? 'mov' : 'mp4',
       totalBytes: bytes,
-      originalBytes: Math.max(bytes, Number(originalBytes) || bytes),
-      durationSec: Number(dur.toFixed(1)),
-      posterDataUrl: posterDataUrl || '',
-      teamId: validTeamId,
-      chunkSize: VIDEO_CHUNK_SIZE,
+      durationSec: durationSec !== null && Number.isFinite(Number(durationSec)) ? Number(Number(durationSec).toFixed(1)) : 0,
+      chunkSize: UPLOAD_CHUNK_SIZE,
       chunkCount,
       uploadedIndices: [],
       status: 'uploading',
+      processingPct: 0,
+      processingStage: 'Uploading chunks...',
+      error: '',
       createdAt: new Date().toISOString(),
     });
 
     return res.status(201).json({
       uploadId: uploadRef.id,
-      chunkSize: VIDEO_CHUNK_SIZE,
+      chunkSize: UPLOAD_CHUNK_SIZE,
       chunkCount,
     });
   } catch (err) {
     console.error('Video upload init error:', err);
-    return res.status(500).json({ error: 'Failed to initialize video upload.' });
+    return res.status(500).json({ error: 'Failed to initialize resumable video upload.' });
   }
 });
 
 app.put(
   '/api/uploads/video/:uploadId/chunk/:index',
   requireAuth,
-  express.raw({ type: 'application/octet-stream', limit: '900kb' }),
+  express.raw({ type: 'application/octet-stream', limit: '850kb' }),
   async (req, res) => {
     try {
       const uid = req.user.uid;
       const uploadId = String(req.params.uploadId || '').trim();
       const index = Number(req.params.index);
-      if (!Number.isInteger(index) || index < 0 || index > 25) {
+      if (!Number.isInteger(index) || index < 0 || index > 160) {
         return res.status(400).json({ error: 'Invalid video chunk index.' });
       }
-      if (!Buffer.isBuffer(req.body) || req.body.length === 0 || req.body.length > VIDEO_CHUNK_SIZE + 4096) {
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0 || req.body.length > UPLOAD_CHUNK_SIZE + 4096) {
         return res.status(400).json({ error: 'Invalid video chunk payload size.' });
       }
 
@@ -733,15 +1084,14 @@ app.put(
       if (!uploadSnap.exists) return res.status(404).json({ error: 'Upload session not found.' });
       const session = uploadSnap.data();
       if (session.uid !== uid) return res.status(403).json({ error: 'Not authorized for this upload session.' });
-      if (session.status !== 'uploading') return res.status(400).json({ error: 'Upload session is already closed.' });
+      if (session.status !== 'uploading') return res.status(400).json({ error: 'Upload session is not accepting chunks.' });
       if (index >= session.chunkCount) return res.status(400).json({ error: 'Chunk index out of bounds.' });
 
       if (index === 0 && !hasIsoBaseMediaHeader(req.body)) {
-        return res.status(400).json({ error: 'Uploaded file is not a valid MP4 or MOV video.' });
+        return res.status(400).json({ error: 'File header is not a valid MP4 or MOV video.' });
       }
 
-      const chunkRef = db.collection('videoChunks').doc(`${uploadId}_${index}`);
-      await chunkRef.set({
+      await db.collection('videoRawChunks').doc(`${uploadId}_${index}`).set({
         videoId: uploadId,
         index,
         data: req.body,
@@ -761,33 +1111,106 @@ app.put(
   }
 );
 
-app.post('/api/uploads/video/:uploadId/complete', requireAuth, async (req, res) => {
+app.get('/api/uploads/video/:uploadId/status', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const uploadId = String(req.params.uploadId || '').trim();
+    const snap = await db.collection('videoUploads').doc(uploadId).get();
+    if (!snap.exists) return res.status(404).json({ error: 'Upload session not found.' });
+    const s = snap.data();
+    if (s.uid !== uid) return res.status(403).json({ error: 'Not authorized for this upload.' });
+    return res.json({
+      status: s.status,
+      chunkSize: s.chunkSize,
+      chunkCount: s.chunkCount,
+      uploadedIndices: Array.isArray(s.uploadedIndices) ? s.uploadedIndices : [],
+      processingPct: s.processingPct || 0,
+      processingStage: s.processingStage || '',
+      error: s.error || '',
+      finalBytes: s.finalBytes || 0,
+      durationSec: s.durationSec || 0,
+      transcoded: Boolean(s.transcoded),
+      posterDataUrl: s.posterDataUrl || '',
+    });
+  } catch (err) {
+    console.error('Video status error:', err);
+    return res.status(500).json({ error: 'Could not read upload status.' });
+  }
+});
+
+app.post('/api/uploads/video/:uploadId/process', requireAuth, async (req, res) => {
   try {
     const uid = req.user.uid;
     const uploadId = String(req.params.uploadId || '').trim();
     const uploadRef = db.collection('videoUploads').doc(uploadId);
+    const snap = await uploadRef.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Upload session not found.' });
+    const session = snap.data();
+    if (session.uid !== uid) return res.status(403).json({ error: 'Not authorized for this upload.' });
+    if (session.status === 'ready') return res.json({ accepted: true, status: 'ready' });
+    if (session.status === 'processing') return res.json({ accepted: true, status: 'processing' });
+    if (session.status !== 'uploading') return res.status(400).json({ error: 'Upload session cannot be processed.' });
+
+    const uploadedCount = Array.isArray(session.uploadedIndices) ? session.uploadedIndices.length : 0;
+    if (uploadedCount < session.chunkCount) {
+      return res.status(400).json({
+        error: `Upload incomplete (${uploadedCount}/${session.chunkCount} parts). Tap Resume Upload to finish.`,
+      });
+    }
+
+    await uploadRef.update({
+      status: 'processing',
+      processingPct: 5,
+      processingStage: 'Queued for H.264 MP4 optimization...',
+      error: '',
+      updatedAt: new Date().toISOString(),
+    });
+
+    enqueueVideoProcessing(uploadId);
+    return res.status(202).json({ accepted: true, status: 'processing' });
+  } catch (err) {
+    console.error('Trigger process error:', err);
+    return res.status(500).json({ error: 'Could not start backend video processing.' });
+  }
+});
+
+app.post('/api/uploads/video/:uploadId/publish', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const uploadId = String(req.params.uploadId || '').trim();
+    const { challengeId, caption, teamId = '' } = req.body || {};
+
+    if (typeof challengeId !== 'string' || !challengeId) {
+      return res.status(400).json({ error: 'Please select an active challenge.' });
+    }
+    const cleanCaption = String(caption || '').trim();
+    if (cleanCaption.length < 2 || cleanCaption.length > 280) {
+      return res.status(400).json({ error: 'Caption must be 2 to 280 characters.' });
+    }
+
+    const uploadRef = db.collection('videoUploads').doc(uploadId);
     const uploadSnap = await uploadRef.get();
     if (!uploadSnap.exists) return res.status(404).json({ error: 'Upload session not found.' });
     const session = uploadSnap.data();
-    if (session.uid !== uid) return res.status(403).json({ error: 'Not authorized for this upload session.' });
-    if (session.status !== 'uploading') return res.status(400).json({ error: 'Upload already completed.' });
-
-    const chunkRefs = Array.from({ length: session.chunkCount }, (_, i) =>
-      db.collection('videoChunks').doc(`${uploadId}_${i}`)
-    );
-    const chunkSnaps = await db.getAll(...chunkRefs);
-    let actualTotalBytes = 0;
-    for (let i = 0; i < chunkSnaps.length; i++) {
-      if (!chunkSnaps[i].exists) {
-        return res.status(400).json({ error: `Missing video part ${i + 1} of ${session.chunkCount}. Please retry upload.` });
-      }
-      actualTotalBytes += Number(chunkSnaps[i].data().byteLength) || 0;
+    if (session.uid !== uid) return res.status(403).json({ error: 'Not authorized to publish this video.' });
+    if (session.status !== 'ready') {
+      return res.status(409).json({ error: 'Video is still finishing upload or conversion. Please wait a moment.' });
     }
 
-    const challengeRef = db.collection('challenges').doc(session.challengeId);
+    const challengeRef = db.collection('challenges').doc(challengeId);
     const challengeSnap = await challengeRef.get();
-    if (!challengeSnap.exists) return res.status(404).json({ error: 'Challenge not found.' });
+    if (!challengeSnap.exists || challengeSnap.data().status !== 'active') {
+      return res.status(400).json({ error: 'Selected challenge is not active.' });
+    }
     const challenge = challengeSnap.data();
+
+    let validTeamId = '';
+    if (typeof teamId === 'string' && teamId.trim()) {
+      const tSnap = await db.collection('teams').doc(teamId.trim()).get();
+      if (tSnap.exists && Array.isArray(tSnap.data()?.memberIds) && tSnap.data().memberIds.includes(uid)) {
+        validTeamId = tSnap.id;
+      }
+    }
 
     const profile = (await db.collection('publicProfiles').doc(uid).get()).data() || {};
     const subRef = db.collection('submissions').doc(uploadId);
@@ -801,18 +1224,18 @@ app.post('/api/uploads/video/:uploadId/complete', requireAuth, async (req, res) 
       authorName: profile.displayName || 'Creator',
       authorHandle: profile.handle || 'creator',
       authorAvatar: profile.avatarUrl || '',
-      caption: session.caption,
+      caption: cleanCaption,
       mediaType: 'video',
       videoUrl: `/api/media/video/${uploadId}`,
       posterDataUrl: session.posterDataUrl || '',
       videoDurationSec: session.durationSec,
-      videoMimeType: session.mimeType,
-      videoTotalBytes: actualTotalBytes,
-      videoChunkCount: session.chunkCount,
-      videoChunkSize: session.chunkSize,
-      originalBytes: session.originalBytes,
-      compressedBytes: actualTotalBytes,
-      teamId: session.teamId || '',
+      videoMimeType: 'video/mp4',
+      videoTotalBytes: session.finalBytes,
+      videoChunkCount: session.finalChunkCount,
+      videoChunkSize: session.finalChunkSize || FINAL_CHUNK_SIZE,
+      originalBytes: session.totalBytes,
+      compressedBytes: session.finalBytes,
+      teamId: validTeamId,
       likeCount: 0,
       voteCount: 0,
       commentCount: 0,
@@ -822,14 +1245,14 @@ app.post('/api/uploads/video/:uploadId/complete', requireAuth, async (req, res) 
     };
 
     await subRef.set(submission);
-    await uploadRef.update({ status: 'completed', completedAt: now, actualTotalBytes });
+    await uploadRef.update({ status: 'published', publishedAt: now });
     await challengeRef.update({ entriesCount: FieldValue.increment(1) });
 
     const xpEarned = Number(challenge.xpReward) || 120;
     await grantXpAndBadges(uid, xpEarned, ['first-drop'], { entriesCount: 1 });
 
-    if (session.teamId) {
-      await db.collection('teams').doc(session.teamId).update({
+    if (validTeamId) {
+      await db.collection('teams').doc(validTeamId).update({
         teamXp: FieldValue.increment(xpEarned),
         submissionsCount: FieldValue.increment(1),
       });
@@ -846,8 +1269,31 @@ app.post('/api/uploads/video/:uploadId/complete', requireAuth, async (req, res) 
 
     return res.status(201).json({ submission, xpEarned });
   } catch (err) {
-    console.error('Complete video upload error:', err);
-    return res.status(500).json({ error: 'Failed to finalize video entry.' });
+    console.error('Publish video error:', err);
+    return res.status(500).json({ error: 'Failed to publish video entry.' });
+  }
+});
+
+app.delete('/api/uploads/video/:uploadId', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const uploadId = String(req.params.uploadId || '').trim();
+    const uploadRef = db.collection('videoUploads').doc(uploadId);
+    const snap = await uploadRef.get();
+    if (!snap.exists) return res.json({ cancelled: true });
+    const s = snap.data();
+    if (s.uid !== uid) return res.status(403).json({ error: 'Not authorized.' });
+    if (s.status === 'published') return res.status(400).json({ error: 'Already published.' });
+
+    await uploadRef.update({ status: 'cancelled', updatedAt: new Date().toISOString() });
+    await deleteChunkDocs('videoRawChunks', uploadId, s.chunkCount || 0);
+    if (s.finalChunkCount) {
+      await deleteChunkDocs('videoChunks', uploadId, s.finalChunkCount);
+    }
+    return res.json({ cancelled: true });
+  } catch (err) {
+    console.error('Cancel upload error:', err);
+    return res.status(500).json({ error: 'Could not cancel upload.' });
   }
 });
 
@@ -865,7 +1311,7 @@ async function handleVideoStream(req, res) {
     }
 
     const totalBytes = Number(sub.videoTotalBytes || sub.compressedBytes || 0);
-    const chunkSize = Number(sub.videoChunkSize || VIDEO_CHUNK_SIZE);
+    const chunkSize = Number(sub.videoChunkSize || FINAL_CHUNK_SIZE);
     const chunkCount = Number(sub.videoChunkCount || Math.ceil(totalBytes / chunkSize));
     const mimeType = ALLOWED_VIDEO_MIMES.has(sub.videoMimeType) ? sub.videoMimeType : 'video/mp4';
     const ext = mimeType === 'video/quicktime' ? 'mov' : 'mp4';
@@ -888,7 +1334,6 @@ async function handleVideoStream(req, res) {
     if (rangeHeader && typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
       const [rawStart, rawEnd] = rangeHeader.replace(/^bytes=/, '').split('-');
       const start = rawStart === '' ? 0 : Number.parseInt(rawStart, 10);
-      // Cap open-ended ranges to ~1.5 MB per response for instant mobile start & low memory usage
       const maxWindowEnd = Math.min(totalBytes - 1, start + chunkSize * 2 - 1);
       const parsedEnd = rawEnd === '' || rawEnd === undefined ? maxWindowEnd : Number.parseInt(rawEnd, 10);
       const end = Math.min(totalBytes - 1, Math.min(parsedEnd, start + chunkSize * 3 - 1));
@@ -926,7 +1371,6 @@ async function handleVideoStream(req, res) {
       return res.end(out);
     }
 
-    // Full stream fallback when no Range header is sent
     res.status(200);
     res.setHeader('Content-Length', String(totalBytes));
     for (let i = 0; i < chunkCount; i++) {

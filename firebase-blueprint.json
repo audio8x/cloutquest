@@ -363,11 +363,15 @@
     },
     "/videoUploads/{uploadId}": {
       "schema": "VideoUploadSession",
-      "description": "Server-only chunked video upload sessions (client read/write denied)."
+      "description": "Server-only resumable chunked video upload sessions (client read/write denied)."
+    },
+    "/videoRawChunks/{chunkId}": {
+      "schema": "VideoChunk",
+      "description": "Server-only temporary raw video chunks deleted immediately after backend FFmpeg processing (client read/write denied)."
     },
     "/videoChunks/{chunkId}": {
       "schema": "VideoChunk",
-      "description": "Server-only permanent binary video chunks streamed via HTTP 206 byte ranges (client read/write denied)."
+      "description": "Server-only permanent H.264 MP4 binary video chunks streamed via HTTP 206 byte ranges (client read/write denied)."
     }
   }
 }

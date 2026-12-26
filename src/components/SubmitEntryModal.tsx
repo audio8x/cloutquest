@@ -10,18 +10,19 @@ import {
   AlertCircle,
   CheckCircle2,
   Play,
+  RotateCcw,
+  Trash2,
 } from 'lucide-react';
 import { Challenge, Team } from '../types';
 import { compressImageFile, formatBytes } from '../utils/imageCompress';
 import {
   formatDuration,
+  inspectVideoQuick,
   MAX_VIDEO_DURATION_SEC,
   MIN_VIDEO_DURATION_SEC,
-  processAndCompressVideo,
-  ProcessedVideo,
-  VIDEO_CHUNK_SIZE,
+  VideoMetadata,
 } from '../utils/videoProcess';
-import { auth } from '../firebase';
+import { ResumableVideoUploader, UploadProgressState } from '../utils/videoUpload';
 import { apiRequest } from '../utils/api';
 
 interface SubmitEntryModalProps {
@@ -41,6 +42,19 @@ interface SubmitEntryModalProps {
   }) => Promise<void>;
   onVideoPublished: (xpEarned: number) => void;
 }
+
+const INITIAL_UPLOAD_STATE: UploadProgressState = {
+  phase: 'idle',
+  uploadId: null,
+  uploadedBytes: 0,
+  totalBytes: 0,
+  uploadPct: 0,
+  processingPct: 0,
+  currentChunk: 0,
+  totalChunks: 0,
+  statusText: '',
+  error: null,
+};
 
 export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
   challenges,
@@ -62,15 +76,19 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
   const [photoDataUrl, setPhotoDataUrl] = useState('');
   const [photoOrigBytes, setPhotoOrigBytes] = useState(0);
   const [photoCompBytes, setPhotoCompBytes] = useState(0);
+  const [photoStatus, setPhotoStatus] = useState('');
+  const [photoBusy, setPhotoBusy] = useState(false);
 
-  // Video state
-  const [processedVideo, setProcessedVideo] = useState<ProcessedVideo | null>(null);
+  // Video state (uploads in background while user writes caption!)
+  const [videoFile, setVideoFile] = useState<File | null>(null);
+  const [videoMeta, setVideoMeta] = useState<VideoMetadata | null>(null);
   const [videoPreviewUrl, setVideoPreviewUrl] = useState('');
-  const [processingPct, setProcessingPct] = useState<number>(0);
-  const [uploadPct, setUploadPct] = useState<number>(0);
-  const [statusMsg, setStatusMsg] = useState('');
+  const [uploadState, setUploadState] = useState<UploadProgressState>(INITIAL_UPLOAD_STATE);
+  const [publishing, setPublishing] = useState(false);
+  const [queuedAutoPublish, setQueuedAutoPublish] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
-  const [busy, setBusy] = useState(false);
+
+  const uploaderRef = useRef<ResumableVideoUploader>(new ResumableVideoUploader());
 
   // Optional in-app live camera recorder state
   const [liveRecOpen, setLiveRecOpen] = useState(false);
@@ -87,8 +105,22 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
     return () => {
       if (videoPreviewUrl) URL.revokeObjectURL(videoPreviewUrl);
       stopCameraStream();
+      // Cancel unfinished upload if modal closes before publishing
+      if (uploaderRef.current.getUploadId()) {
+        uploaderRef.current.cancel();
+      }
     };
   }, []);
+
+  // Auto-publish if the user clicked Publish while video was still uploading/processing
+  useEffect(() => {
+    if (queuedAutoPublish && uploadState.phase === 'ready' && uploadState.uploadId && !publishing) {
+      setQueuedAutoPublish(false);
+      publishReadyVideo(uploadState.uploadId);
+    } else if (queuedAutoPublish && (uploadState.phase === 'error' || uploadState.phase === 'cancelled')) {
+      setQueuedAutoPublish(false);
+    }
+  }, [queuedAutoPublish, uploadState.phase, uploadState.uploadId, publishing]);
 
   const stopCameraStream = () => {
     if (recTimerRef.current) {
@@ -106,63 +138,97 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
     setLiveRecOpen(false);
   };
 
-  const clearVideo = () => {
+  const resetVideoUpload = async () => {
+    setQueuedAutoPublish(false);
+    await uploaderRef.current.cancel();
+    uploaderRef.current = new ResumableVideoUploader();
     if (videoPreviewUrl) URL.revokeObjectURL(videoPreviewUrl);
     setVideoPreviewUrl('');
-    setProcessedVideo(null);
-    setProcessingPct(0);
-    setUploadPct(0);
-    setStatusMsg('');
+    setVideoFile(null);
+    setVideoMeta(null);
+    setUploadState(INITIAL_UPLOAD_STATE);
     setErrorMsg('');
   };
 
   const handlePhotoPick = async (file?: File) => {
     if (!file) return;
     setErrorMsg('');
-    setStatusMsg('Compressing photo...');
+    setPhotoStatus('Compressing photo...');
     try {
       const res = await compressImageFile(file);
       setPhotoDataUrl(res.dataUrl);
       setPhotoOrigBytes(res.originalBytes);
       setPhotoCompBytes(res.compressedBytes);
       const savedPct = Math.max(0, Math.round((1 - res.compressedBytes / Math.max(1, res.originalBytes)) * 100));
-      setStatusMsg(`Optimized: ${formatBytes(res.originalBytes)} → ${formatBytes(res.compressedBytes)} (${savedPct}% smaller)`);
+      setPhotoStatus(`Optimized: ${formatBytes(res.originalBytes)} → ${formatBytes(res.compressedBytes)} (${savedPct}% smaller)`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Image compression failed.');
-      setStatusMsg('');
+      setPhotoStatus('');
       setPhotoDataUrl('');
     }
   };
 
+  const startBackgroundUpload = async (file: File, meta: VideoMetadata, resumeId?: string | null) => {
+    const signedIn = await onEnsureSignedIn();
+    if (!signedIn) {
+      setUploadState({
+        ...INITIAL_UPLOAD_STATE,
+        phase: 'error',
+        totalBytes: file.size,
+        error: 'Sign in with Google to start uploading your video.',
+      });
+      return;
+    }
+    await uploaderRef.current.startOrResume(
+      file,
+      meta,
+      (nextState) => {
+        setUploadState(nextState);
+        if (nextState.error) setErrorMsg(nextState.error);
+      },
+      resumeId
+    );
+  };
+
   const handleVideoPick = async (file?: File) => {
     if (!file) return;
-    clearVideo();
-    setBusy(true);
+    await resetVideoUpload();
     setErrorMsg('');
     try {
-      const processed = await processAndCompressVideo(file, (pct, stage) => {
-        setProcessingPct(pct);
-        setStatusMsg(stage);
-      });
-      const previewUrl = URL.createObjectURL(processed.blob);
-      setProcessedVideo(processed);
+      // Fast, non-blocking metadata check (max 4.5s, zero client re-encoding)
+      const meta = await inspectVideoQuick(file);
+      const previewUrl = URL.createObjectURL(file);
+      setVideoFile(file);
+      setVideoMeta(meta);
       setVideoPreviewUrl(previewUrl);
-      const ratioNote = processed.wasCompressed
-        ? `Compressed ${formatBytes(processed.originalBytes)} → ${formatBytes(processed.compressedBytes)}`
-        : `Ready (${formatBytes(processed.compressedBytes)})`;
-      setStatusMsg(`${formatDuration(processed.durationSec)} • ${ratioNote}`);
+      // Immediately start resumable background upload while user writes caption!
+      void startBackgroundUpload(file, meta, null);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not process video.');
-      setStatusMsg('');
-    } finally {
-      setBusy(false);
+      setErrorMsg(err instanceof Error ? err.message : 'Could not read selected video.');
     }
+  };
+
+  const handleResumeUpload = () => {
+    if (!videoFile || !videoMeta) return;
+    setErrorMsg('');
+    void startBackgroundUpload(videoFile, videoMeta, uploadState.uploadId);
+  };
+
+  const handleCancelUpload = async () => {
+    setQueuedAutoPublish(false);
+    await uploaderRef.current.cancel();
+    uploaderRef.current = new ResumableVideoUploader();
+    setUploadState((prev) => ({
+      ...prev,
+      phase: 'cancelled',
+      statusText: 'Upload cancelled. You can retry or choose a different video.',
+    }));
   };
 
   const startLiveCamera = async (facing: 'user' | 'environment' = facingMode) => {
     setErrorMsg('');
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      setErrorMsg('Use "Record with Camera" above to record directly with your native phone camera.');
+      setErrorMsg('Tap "Record Camera" above to record directly with your native iPhone or Android camera.');
       return;
     }
     const supportedMime = ['video/mp4;codecs=avc1,mp4a', 'video/mp4'].find((m) => {
@@ -173,7 +239,7 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
       }
     });
     if (!supportedMime) {
-      setErrorMsg('Your browser prefers native camera capture. Tap "Record with Camera" above for MP4/MOV recording.');
+      setErrorMsg('Tap "Record Camera" above to record MP4/MOV video with your native device camera.');
       return;
     }
 
@@ -192,7 +258,7 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
         }
       }, 60);
     } catch {
-      setErrorMsg('Camera or microphone permission was denied. You can still tap "Record with Camera" or upload from your camera roll.');
+      setErrorMsg('Camera or microphone permission was denied. You can still use "Record Camera" or upload from Camera Roll.');
     }
   };
 
@@ -202,8 +268,8 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
     recChunksRef.current = [];
     const recorder = new MediaRecorder(streamRef.current, {
       mimeType: supportedMime,
-      videoBitsPerSecond: 850_000,
-      audioBitsPerSecond: 64_000,
+      videoBitsPerSecond: 1_200_000,
+      audioBitsPerSecond: 96_000,
     });
     recorder.ondataavailable = (ev) => {
       if (ev.data && ev.data.size > 0) recChunksRef.current.push(ev.data);
@@ -242,70 +308,27 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
     }
   };
 
-  const uploadVideoInChunks = async (video: ProcessedVideo) => {
-    if (!(await onEnsureSignedIn())) return;
-    if (!auth.currentUser) throw new Error('Please sign in with Google to publish.');
-
-    setUploadPct(2);
-    setStatusMsg('Initializing secure cloud upload...');
-    const initRes = await apiRequest<{ uploadId: string; chunkSize: number; chunkCount: number }>(
-      '/api/uploads/video/init',
-      {
+  const publishReadyVideo = async (readyUploadId: string) => {
+    setPublishing(true);
+    setErrorMsg('');
+    try {
+      const res = await apiRequest<{ xpEarned: number }>(`/api/uploads/video/${readyUploadId}/publish`, {
         method: 'POST',
         body: {
           challengeId,
           caption: caption.trim(),
-          mimeType: video.mimeType,
-          totalBytes: video.blob.size,
-          originalBytes: video.originalBytes,
-          durationSec: Number(video.durationSec.toFixed(1)),
-          posterDataUrl: video.posterDataUrl,
           teamId: teamId || '',
         },
-      }
-    );
-
-    const { uploadId, chunkSize = VIDEO_CHUNK_SIZE, chunkCount } = initRes;
-    const token = await auth.currentUser.getIdToken();
-
-    for (let i = 0; i < chunkCount; i++) {
-      const start = i * chunkSize;
-      const end = Math.min(video.blob.size, start + chunkSize);
-      const slice = video.blob.slice(start, end);
-      setStatusMsg(`Uploading chunk ${i + 1} of ${chunkCount}...`);
-
-      let uploaded = false;
-      let lastErr = 'Chunk upload failed.';
-      for (let attempt = 0; attempt < 2 && !uploaded; attempt++) {
-        const res = await fetch(`/api/uploads/video/${uploadId}/chunk/${i}`, {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/octet-stream',
-          },
-          body: slice,
-        });
-        if (res.ok) {
-          uploaded = true;
-        } else {
-          const data = await res.json().catch(() => ({}));
-          lastErr = (data as { error?: string })?.error || `Upload interrupted on part ${i + 1}`;
-        }
-      }
-      if (!uploaded) {
-        throw new Error(lastErr);
-      }
-      const pct = Math.min(95, Math.round(((i + 1) / chunkCount) * 92) + 3);
-      setUploadPct(pct);
+      });
+      // Clear uploader ref so unmount cleanup does not delete the published video
+      uploaderRef.current = new ResumableVideoUploader();
+      onVideoPublished(res.xpEarned);
+      onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not publish video.');
+    } finally {
+      setPublishing(false);
     }
-
-    setStatusMsg('Finalizing video and awarding XP...');
-    const completeRes = await apiRequest<{ xpEarned: number }>(`/api/uploads/video/${uploadId}/complete`, {
-      method: 'POST',
-    });
-    setUploadPct(100);
-    onVideoPublished(completeRes.xpEarned);
-    onClose();
   };
 
   const handleForm = async (e: React.FormEvent) => {
@@ -316,17 +339,17 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
       return;
     }
     if (caption.trim().length < 2) {
-      setErrorMsg('Add a short caption (at least 2 characters).');
+      setErrorMsg('Write a caption (at least 2 characters) to publish.');
       return;
     }
 
-    setBusy(true);
-    try {
-      if (mode === 'photo') {
-        if (!photoDataUrl) {
-          setErrorMsg('Please select a photo first.');
-          return;
-        }
+    if (mode === 'photo') {
+      if (!photoDataUrl) {
+        setErrorMsg('Please choose a photo first.');
+        return;
+      }
+      setPhotoBusy(true);
+      try {
         await onSubmitPhoto({
           challengeId,
           caption: caption.trim(),
@@ -336,38 +359,66 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
           teamId: teamId || undefined,
         });
         onClose();
-      } else {
-        if (!processedVideo) {
-          setErrorMsg('Please record or upload a video (5s – 3m, MP4 or MOV) first.');
-          return;
-        }
-        await uploadVideoInChunks(processedVideo);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Photo upload failed.');
+      } finally {
+        setPhotoBusy(false);
       }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Upload failed. Please try again.');
-    } finally {
-      setBusy(false);
+      return;
+    }
+
+    // Video mode
+    if (!videoFile) {
+      setErrorMsg('Please record or pick an MP4/MOV video (5s – 3m) first.');
+      return;
+    }
+
+    if (uploadState.phase === 'ready' && uploadState.uploadId) {
+      await publishReadyVideo(uploadState.uploadId);
+      return;
+    }
+
+    if (uploadState.phase === 'initializing' || uploadState.phase === 'uploading' || uploadState.phase === 'processing') {
+      setQueuedAutoPublish(true);
+      return;
+    }
+
+    if (uploadState.phase === 'error' || uploadState.phase === 'cancelled') {
+      setQueuedAutoPublish(true);
+      handleResumeUpload();
     }
   };
 
+  const isUploadingOrProcessing =
+    uploadState.phase === 'initializing' ||
+    uploadState.phase === 'uploading' ||
+    uploadState.phase === 'processing';
+
+  const activeBarPct =
+    uploadState.phase === 'processing'
+      ? uploadState.processingPct
+      : uploadState.phase === 'ready'
+      ? 100
+      : uploadState.uploadPct;
+
   return (
-    <div className="cq-modal-backdrop" onClick={() => !busy && onClose()}>
+    <div className="cq-modal-backdrop" onClick={() => !publishing && !photoBusy && onClose()}>
       <div className="cq-modal" onClick={(e) => e.stopPropagation()}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
           <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.3rem' }}>Drop Challenge Entry</h2>
-          <button className="btn-ghost" onClick={onClose} disabled={busy} aria-label="Close upload modal">
+          <button className="btn-ghost" onClick={onClose} disabled={publishing || photoBusy} aria-label="Close upload modal">
             <X size={16} />
           </button>
         </div>
 
-        {/* Unlocked Video & Photo Switcher */}
+        {/* Short Video & Photo Switcher */}
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 16 }}>
           <button
             type="button"
             id="mode-video-btn"
             className={mode === 'video' ? 'btn-glow' : 'btn-ghost'}
             style={{ padding: '10px 12px', fontSize: '0.84rem' }}
-            disabled={busy}
+            disabled={publishing || photoBusy}
             onClick={() => {
               setMode('video');
               setErrorMsg('');
@@ -380,7 +431,7 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
             id="mode-photo-btn"
             className={mode === 'photo' ? 'btn-glow' : 'btn-ghost'}
             style={{ padding: '10px 12px', fontSize: '0.84rem' }}
-            disabled={busy}
+            disabled={publishing || photoBusy}
             onClick={() => {
               stopCameraStream();
               setMode('photo');
@@ -397,13 +448,14 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
           </p>
         ) : (
           <form onSubmit={handleForm}>
+            {/* Challenge, Squad, and Caption ALWAYS stay unlocked so users can type while videos upload! */}
             <div className="cq-field">
               <label className="cq-label" htmlFor="entry-challenge">Select Challenge</label>
               <select
                 id="entry-challenge"
                 className="cq-select"
                 value={challengeId}
-                disabled={busy}
+                disabled={publishing || photoBusy}
                 onChange={(e) => setChallengeId(e.target.value)}
               >
                 {activeChallenges.map((c) => (
@@ -417,7 +469,13 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
             {myTeams.length > 0 && (
               <div className="cq-field">
                 <label className="cq-label" htmlFor="entry-team">Credit Squad XP (Optional)</label>
-                <select id="entry-team" className="cq-select" value={teamId} disabled={busy} onChange={(e) => setTeamId(e.target.value)}>
+                <select
+                  id="entry-team"
+                  className="cq-select"
+                  value={teamId}
+                  disabled={publishing || photoBusy}
+                  onChange={(e) => setTeamId(e.target.value)}
+                >
                   <option value="">Solo Entry</option>
                   {myTeams.map((t) => (
                     <option key={t.id} value={t.id}>[{t.tag}] {t.name}</option>
@@ -428,38 +486,46 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
 
             {mode === 'video' ? (
               <div className="cq-field">
-                <label className="cq-label">Video Clip (MP4 / MOV • 5s to 3 min • Auto-Optimized)</label>
+                <label className="cq-label">Video Clip (MP4 / MOV / iPhone HEVC • 5s to 3 min • Up to 100 MB)</label>
 
-                {!liveRecOpen ? (
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                    {/* Native iPhone / Android Camera Recording */}
-                    <label className="btn-gold" style={{ cursor: busy ? 'not-allowed' : 'pointer', padding: '11px 10px', fontSize: '0.8rem', textAlign: 'center' }}>
-                      <Video size={15} /> Record Camera
-                      <input
-                        id="video-camera-input"
-                        type="file"
-                        accept="video/mp4,video/quicktime,video/*"
-                        capture="environment"
-                        disabled={busy}
-                        style={{ display: 'none' }}
-                        onChange={(e) => handleVideoPick(e.target.files?.[0])}
-                      />
-                    </label>
+                {!liveRecOpen && !videoFile && (
+                  <>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                      <label className="btn-gold" style={{ cursor: 'pointer', padding: '11px 10px', fontSize: '0.8rem', textAlign: 'center' }}>
+                        <Video size={15} /> Record Camera
+                        <input
+                          id="video-camera-input"
+                          type="file"
+                          accept="video/mp4,video/quicktime,video/*"
+                          capture="environment"
+                          style={{ display: 'none' }}
+                          onChange={(e) => handleVideoPick(e.target.files?.[0])}
+                        />
+                      </label>
 
-                    {/* Camera Roll / Gallery Upload */}
-                    <label className="btn-ghost" style={{ cursor: busy ? 'not-allowed' : 'pointer', padding: '11px 10px', fontSize: '0.8rem', textAlign: 'center' }}>
-                      <Upload size={15} /> Camera Roll
-                      <input
-                        id="video-roll-input"
-                        type="file"
-                        accept="video/mp4,video/quicktime,.mp4,.mov"
-                        disabled={busy}
-                        style={{ display: 'none' }}
-                        onChange={(e) => handleVideoPick(e.target.files?.[0])}
-                      />
-                    </label>
-                  </div>
-                ) : (
+                      <label className="btn-ghost" style={{ cursor: 'pointer', padding: '11px 10px', fontSize: '0.8rem', textAlign: 'center' }}>
+                        <Upload size={15} /> Camera Roll
+                        <input
+                          id="video-roll-input"
+                          type="file"
+                          accept="video/mp4,video/quicktime,.mp4,.mov,.m4v"
+                          style={{ display: 'none' }}
+                          onChange={(e) => handleVideoPick(e.target.files?.[0])}
+                        />
+                      </label>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ marginTop: 6, fontSize: '0.78rem', padding: '7px 10px' }}
+                      onClick={() => startLiveCamera()}
+                    >
+                      <Camera size={14} /> Or Open In-App Live Studio Recorder
+                    </button>
+                  </>
+                )}
+
+                {liveRecOpen && (
                   <div style={{ borderRadius: 14, overflow: 'hidden', border: '1px solid var(--blue-400)', background: '#05050a', padding: 10 }}>
                     <video
                       ref={liveVideoRef}
@@ -504,69 +570,82 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
                   </div>
                 )}
 
-                {!liveRecOpen && !videoPreviewUrl && (
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    style={{ marginTop: 6, fontSize: '0.78rem', padding: '7px 10px' }}
-                    disabled={busy}
-                    onClick={() => startLiveCamera()}
+                {/* Real Upload & Server Processing Progress Card */}
+                {videoFile && (
+                  <div
+                    style={{
+                      marginTop: 8,
+                      padding: 12,
+                      borderRadius: 14,
+                      background: 'rgba(15, 15, 30, 0.85)',
+                      border: '1px solid rgba(0, 229, 255, 0.3)',
+                    }}
                   >
-                    <Camera size={14} /> Or Open In-App Live Studio Recorder
-                  </button>
-                )}
+                    {videoPreviewUrl && (
+                      <video
+                        src={videoPreviewUrl}
+                        poster={uploadState.posterDataUrl || undefined}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        style={{
+                          width: '100%',
+                          maxHeight: 230,
+                          borderRadius: 10,
+                          background: '#000',
+                          marginBottom: 10,
+                        }}
+                      />
+                    )}
 
-                {/* Progress Bar (Compression or Cloud Upload) */}
-                {(processingPct > 0 && processingPct < 100) || (uploadPct > 0 && uploadPct <= 100) ? (
-                  <div style={{ marginTop: 10 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', marginBottom: 4 }}>
-                      <span style={{ color: 'var(--blue-400)', fontWeight: 700 }}>{statusMsg}</span>
-                      <span style={{ color: 'var(--gold-400)', fontWeight: 700 }}>
-                        {uploadPct > 0 ? `${uploadPct}%` : `${processingPct}%`}
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                      <span style={{ fontSize: '0.78rem', fontWeight: 700, color: uploadState.phase === 'ready' ? 'var(--success)' : 'var(--blue-400)' }}>
+                        {uploadState.phase === 'ready' && <CheckCircle2 size={14} style={{ display: 'inline', marginRight: 5, verticalAlign: 'text-bottom' }} />}
+                        {uploadState.statusText || `Selected ${videoFile.name} (${formatBytes(videoFile.size)})`}
+                      </span>
+                      <span style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--gold-400)', flexShrink: 0 }}>
+                        {activeBarPct}%
                       </span>
                     </div>
-                    <div className="cq-xp-track">
-                      <div className="cq-xp-fill" style={{ width: `${uploadPct > 0 ? uploadPct : processingPct}%` }} />
-                    </div>
-                  </div>
-                ) : (
-                  statusMsg && (
-                    <span style={{ fontSize: '0.78rem', color: 'var(--blue-400)', display: 'inline-flex', alignItems: 'center', gap: 5, marginTop: 6 }}>
-                      <CheckCircle2 size={14} /> {statusMsg}
-                    </span>
-                  )
-                )}
 
-                {/* Video Preview Before Publishing */}
-                {videoPreviewUrl && processedVideo && (
-                  <div style={{ marginTop: 10, position: 'relative' }}>
-                    <video
-                      src={videoPreviewUrl}
-                      poster={processedVideo.posterDataUrl || undefined}
-                      controls
-                      playsInline
-                      preload="metadata"
-                      style={{
-                        width: '100%',
-                        maxHeight: 280,
-                        borderRadius: 14,
-                        background: '#000',
-                        border: '1px solid rgba(0, 229, 255, 0.35)',
-                      }}
-                    />
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 6 }}>
-                      <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                        Preview ready • {processedVideo.extension.toUpperCase()} • {formatDuration(processedVideo.durationSec)}
+                    <div className="cq-xp-track" style={{ marginBottom: 8 }}>
+                      <div className="cq-xp-fill" style={{ width: `${activeBarPct}%` }} />
+                    </div>
+
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                      <span style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+                        {uploadState.phase === 'uploading'
+                          ? `Part ${uploadState.currentChunk}/${uploadState.totalChunks} • Write your caption below while uploading`
+                          : uploadState.phase === 'processing'
+                          ? 'Server converting to universal H.264 MP4 + AAC'
+                          : uploadState.durationSec
+                          ? `${formatDuration(uploadState.durationSec)} • H.264 MP4 Ready`
+                          : videoMeta?.durationSec
+                          ? `${formatDuration(videoMeta.durationSec)} • ${videoMeta.extension.toUpperCase()}`
+                          : `${videoMeta?.extension.toUpperCase() || 'VIDEO'} • ${formatBytes(videoFile.size)}`}
                       </span>
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        style={{ padding: '4px 9px', fontSize: '0.74rem' }}
-                        disabled={busy}
-                        onClick={clearVideo}
-                      >
-                        Change Video
-                      </button>
+
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        {isUploadingOrProcessing && (
+                          <button type="button" className="btn-danger" style={{ padding: '5px 10px', fontSize: '0.74rem' }} onClick={handleCancelUpload}>
+                            <X size={13} /> Cancel
+                          </button>
+                        )}
+                        {(uploadState.phase === 'error' || uploadState.phase === 'cancelled') && (
+                          <button type="button" className="btn-gold" style={{ padding: '5px 10px', fontSize: '0.74rem' }} onClick={handleResumeUpload}>
+                            <RotateCcw size={13} /> Resume Upload
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ padding: '5px 9px', fontSize: '0.74rem' }}
+                          disabled={publishing}
+                          onClick={resetVideoUpload}
+                        >
+                          <Trash2 size={13} /> Replace
+                        </button>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -579,12 +658,12 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
                   <input
                     type="file"
                     accept="image/*"
-                    disabled={busy}
+                    disabled={photoBusy}
                     style={{ display: 'none' }}
                     onChange={(e) => handlePhotoPick(e.target.files?.[0])}
                   />
                 </label>
-                {statusMsg && <span style={{ fontSize: '0.78rem', color: 'var(--blue-400)' }}>{statusMsg}</span>}
+                {photoStatus && <span style={{ fontSize: '0.78rem', color: 'var(--blue-400)' }}>{photoStatus}</span>}
                 {photoDataUrl && (
                   <img
                     src={photoDataUrl}
@@ -616,8 +695,11 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
               </div>
             )}
 
+            {/* Caption field is ALWAYS enabled while video uploads in background! */}
             <div className="cq-field">
-              <label className="cq-label" htmlFor="entry-caption">Caption</label>
+              <label className="cq-label" htmlFor="entry-caption">
+                Caption {isUploadingOrProcessing ? '(Write while uploading!)' : ''}
+              </label>
               <textarea
                 id="entry-caption"
                 className="cq-textarea"
@@ -625,8 +707,8 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
                 required
                 minLength={2}
                 maxLength={280}
-                disabled={busy}
-                placeholder={mode === 'video' ? 'Drop your punchline, freestyle bars, or skit title...' : 'Tell the crowd the story behind your shot...'}
+                disabled={publishing || photoBusy}
+                placeholder={mode === 'video' ? 'Write your punchline, freestyle bars, or skit title while your video uploads...' : 'Tell the crowd the story behind your shot...'}
                 value={caption}
                 onChange={(e) => setCaption(e.target.value)}
               />
@@ -637,12 +719,20 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
               type="submit"
               className="btn-glow"
               style={{ width: '100%' }}
-              disabled={busy || (mode === 'video' ? !processedVideo : !photoDataUrl)}
+              disabled={
+                publishing ||
+                photoBusy ||
+                (mode === 'video' ? !videoFile : !photoDataUrl)
+              }
             >
-              {busy
-                ? uploadPct > 0
-                  ? `Uploading Video (${uploadPct}%)...`
-                  : 'Processing Media...'
+              {publishing
+                ? 'Publishing to Discovery Feed...'
+                : photoBusy
+                ? 'Publishing Photo...'
+                : mode === 'video' && queuedAutoPublish
+                ? `Will Publish Automatically (${activeBarPct}%)...`
+                : mode === 'video' && isUploadingOrProcessing
+                ? `Queue Publish (${uploadState.phase === 'processing' ? `Processing ${activeBarPct}%` : `Uploading ${activeBarPct}%`})`
                 : mode === 'video'
                 ? 'Publish Video to Discovery Feed'
                 : 'Publish Photo to Discovery Feed'}
