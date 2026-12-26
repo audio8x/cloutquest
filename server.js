@@ -172,7 +172,14 @@ async function requireAdmin(req, res, next) {
 }
 
 const app = express();
-app.use(compression());
+app.use(
+  compression({
+    filter: (req, res) => {
+      if (req.path.startsWith('/api/media/')) return false;
+      return compression.filter(req, res);
+    },
+  })
+);
 app.use(express.json({ limit: '1mb' }));
 
 // Security headers
@@ -607,6 +614,338 @@ app.post('/api/submissions', requireAuth, async (req, res) => {
     return res.status(500).json({ error: 'Failed to publish submission.' });
   }
 });
+
+// 5b. Permanent Cloud Video Uploads (Chunked Binary Storage + iPhone Safari HTTP 206 Streaming)
+const VIDEO_CHUNK_SIZE = 750_000;
+const MAX_VIDEO_BYTES = 15 * 1024 * 1024;
+const ALLOWED_VIDEO_MIMES = new Set(['video/mp4', 'video/quicktime']);
+
+function hasIsoBaseMediaHeader(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return false;
+  // MP4 and MOV (QuickTime) ISO Base Media files carry 'ftyp', 'moov', 'mdat', or 'wide' atom signatures
+  const headerSlice = buf.subarray(0, Math.min(buf.length, 64)).toString('latin1');
+  return headerSlice.includes('ftyp') || headerSlice.includes('moov') || headerSlice.includes('mdat') || headerSlice.includes('wide');
+}
+
+app.post('/api/uploads/video/init', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const {
+      challengeId,
+      caption,
+      mimeType,
+      totalBytes,
+      originalBytes = 0,
+      durationSec,
+      posterDataUrl = '',
+      teamId = '',
+    } = req.body || {};
+
+    if (typeof challengeId !== 'string' || !challengeId) {
+      return res.status(400).json({ error: 'Please select an active challenge.' });
+    }
+    const cleanCaption = String(caption || '').trim();
+    if (cleanCaption.length < 2 || cleanCaption.length > 280) {
+      return res.status(400).json({ error: 'Caption must be 2 to 280 characters.' });
+    }
+    if (!ALLOWED_VIDEO_MIMES.has(mimeType)) {
+      return res.status(400).json({ error: 'Only MP4 and MOV video formats are supported.' });
+    }
+    const dur = Number(durationSec);
+    if (!Number.isFinite(dur) || dur < 5 || dur > 180) {
+      return res.status(400).json({ error: 'Video duration must be between 5 seconds and 3 minutes (180 seconds).' });
+    }
+    const bytes = Number(totalBytes);
+    if (!Number.isFinite(bytes) || bytes < 4_000 || bytes > MAX_VIDEO_BYTES) {
+      return res.status(400).json({ error: 'Compressed video must be under 15 MB.' });
+    }
+    if (posterDataUrl && !validateDataUrl(posterDataUrl, 180000)) {
+      return res.status(400).json({ error: 'Video thumbnail preview is too large.' });
+    }
+
+    const challengeSnap = await db.collection('challenges').doc(challengeId).get();
+    if (!challengeSnap.exists) return res.status(404).json({ error: 'Challenge not found.' });
+    if (challengeSnap.data().status !== 'active') {
+      return res.status(400).json({ error: 'This challenge is not currently accepting entries.' });
+    }
+
+    let validTeamId = '';
+    if (typeof teamId === 'string' && teamId.trim()) {
+      const tSnap = await db.collection('teams').doc(teamId.trim()).get();
+      if (tSnap.exists && Array.isArray(tSnap.data()?.memberIds) && tSnap.data().memberIds.includes(uid)) {
+        validTeamId = tSnap.id;
+      }
+    }
+
+    const chunkCount = Math.ceil(bytes / VIDEO_CHUNK_SIZE);
+    if (chunkCount < 1 || chunkCount > 22) {
+      return res.status(400).json({ error: 'Video exceeds maximum chunk count.' });
+    }
+
+    const uploadRef = db.collection('videoUploads').doc();
+    await uploadRef.set({
+      id: uploadRef.id,
+      uid,
+      challengeId,
+      caption: cleanCaption,
+      mimeType,
+      totalBytes: bytes,
+      originalBytes: Math.max(bytes, Number(originalBytes) || bytes),
+      durationSec: Number(dur.toFixed(1)),
+      posterDataUrl: posterDataUrl || '',
+      teamId: validTeamId,
+      chunkSize: VIDEO_CHUNK_SIZE,
+      chunkCount,
+      uploadedIndices: [],
+      status: 'uploading',
+      createdAt: new Date().toISOString(),
+    });
+
+    return res.status(201).json({
+      uploadId: uploadRef.id,
+      chunkSize: VIDEO_CHUNK_SIZE,
+      chunkCount,
+    });
+  } catch (err) {
+    console.error('Video upload init error:', err);
+    return res.status(500).json({ error: 'Failed to initialize video upload.' });
+  }
+});
+
+app.put(
+  '/api/uploads/video/:uploadId/chunk/:index',
+  requireAuth,
+  express.raw({ type: 'application/octet-stream', limit: '900kb' }),
+  async (req, res) => {
+    try {
+      const uid = req.user.uid;
+      const uploadId = String(req.params.uploadId || '').trim();
+      const index = Number(req.params.index);
+      if (!Number.isInteger(index) || index < 0 || index > 25) {
+        return res.status(400).json({ error: 'Invalid video chunk index.' });
+      }
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0 || req.body.length > VIDEO_CHUNK_SIZE + 4096) {
+        return res.status(400).json({ error: 'Invalid video chunk payload size.' });
+      }
+
+      const uploadRef = db.collection('videoUploads').doc(uploadId);
+      const uploadSnap = await uploadRef.get();
+      if (!uploadSnap.exists) return res.status(404).json({ error: 'Upload session not found.' });
+      const session = uploadSnap.data();
+      if (session.uid !== uid) return res.status(403).json({ error: 'Not authorized for this upload session.' });
+      if (session.status !== 'uploading') return res.status(400).json({ error: 'Upload session is already closed.' });
+      if (index >= session.chunkCount) return res.status(400).json({ error: 'Chunk index out of bounds.' });
+
+      if (index === 0 && !hasIsoBaseMediaHeader(req.body)) {
+        return res.status(400).json({ error: 'Uploaded file is not a valid MP4 or MOV video.' });
+      }
+
+      const chunkRef = db.collection('videoChunks').doc(`${uploadId}_${index}`);
+      await chunkRef.set({
+        videoId: uploadId,
+        index,
+        data: req.body,
+        byteLength: req.body.length,
+        createdAt: new Date().toISOString(),
+      });
+
+      await uploadRef.update({
+        uploadedIndices: FieldValue.arrayUnion(index),
+      });
+
+      return res.json({ ok: true, index, receivedBytes: req.body.length });
+    } catch (err) {
+      console.error('Video chunk upload error:', err);
+      return res.status(500).json({ error: 'Failed to store video chunk.' });
+    }
+  }
+);
+
+app.post('/api/uploads/video/:uploadId/complete', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const uploadId = String(req.params.uploadId || '').trim();
+    const uploadRef = db.collection('videoUploads').doc(uploadId);
+    const uploadSnap = await uploadRef.get();
+    if (!uploadSnap.exists) return res.status(404).json({ error: 'Upload session not found.' });
+    const session = uploadSnap.data();
+    if (session.uid !== uid) return res.status(403).json({ error: 'Not authorized for this upload session.' });
+    if (session.status !== 'uploading') return res.status(400).json({ error: 'Upload already completed.' });
+
+    const chunkRefs = Array.from({ length: session.chunkCount }, (_, i) =>
+      db.collection('videoChunks').doc(`${uploadId}_${i}`)
+    );
+    const chunkSnaps = await db.getAll(...chunkRefs);
+    let actualTotalBytes = 0;
+    for (let i = 0; i < chunkSnaps.length; i++) {
+      if (!chunkSnaps[i].exists) {
+        return res.status(400).json({ error: `Missing video part ${i + 1} of ${session.chunkCount}. Please retry upload.` });
+      }
+      actualTotalBytes += Number(chunkSnaps[i].data().byteLength) || 0;
+    }
+
+    const challengeRef = db.collection('challenges').doc(session.challengeId);
+    const challengeSnap = await challengeRef.get();
+    if (!challengeSnap.exists) return res.status(404).json({ error: 'Challenge not found.' });
+    const challenge = challengeSnap.data();
+
+    const profile = (await db.collection('publicProfiles').doc(uid).get()).data() || {};
+    const subRef = db.collection('submissions').doc(uploadId);
+    const now = new Date().toISOString();
+    const submission = {
+      id: uploadId,
+      challengeId: challenge.id,
+      challengeTitle: challenge.title,
+      category: challenge.category,
+      authorId: uid,
+      authorName: profile.displayName || 'Creator',
+      authorHandle: profile.handle || 'creator',
+      authorAvatar: profile.avatarUrl || '',
+      caption: session.caption,
+      mediaType: 'video',
+      videoUrl: `/api/media/video/${uploadId}`,
+      posterDataUrl: session.posterDataUrl || '',
+      videoDurationSec: session.durationSec,
+      videoMimeType: session.mimeType,
+      videoTotalBytes: actualTotalBytes,
+      videoChunkCount: session.chunkCount,
+      videoChunkSize: session.chunkSize,
+      originalBytes: session.originalBytes,
+      compressedBytes: actualTotalBytes,
+      teamId: session.teamId || '',
+      likeCount: 0,
+      voteCount: 0,
+      commentCount: 0,
+      shareCount: 0,
+      status: 'active',
+      createdAt: now,
+    };
+
+    await subRef.set(submission);
+    await uploadRef.update({ status: 'completed', completedAt: now, actualTotalBytes });
+    await challengeRef.update({ entriesCount: FieldValue.increment(1) });
+
+    const xpEarned = Number(challenge.xpReward) || 120;
+    await grantXpAndBadges(uid, xpEarned, ['first-drop'], { entriesCount: 1 });
+
+    if (session.teamId) {
+      await db.collection('teams').doc(session.teamId).update({
+        teamXp: FieldValue.increment(xpEarned),
+        submissionsCount: FieldValue.increment(1),
+      });
+    }
+
+    if (challenge.creatorId && challenge.creatorId !== uid) {
+      await createNotification(
+        challenge.creatorId,
+        'entry',
+        `${profile.displayName || 'A creator'} dropped a video entry in "${challenge.title}"!`,
+        profile.displayName || 'Creator'
+      );
+    }
+
+    return res.status(201).json({ submission, xpEarned });
+  } catch (err) {
+    console.error('Complete video upload error:', err);
+    return res.status(500).json({ error: 'Failed to finalize video entry.' });
+  }
+});
+
+// Permanent Cloud Video Streaming with Full HTTP 206 Partial Content Byte-Range Support (iPhone Safari Compatible)
+async function handleVideoStream(req, res) {
+  try {
+    const submissionId = String(req.params.submissionId || '').trim();
+    if (!submissionId || submissionId.length > 128) return res.status(400).end();
+
+    const subSnap = await db.collection('submissions').doc(submissionId).get();
+    if (!subSnap.exists) return res.status(404).json({ error: 'Video not found.' });
+    const sub = subSnap.data();
+    if (sub.mediaType !== 'video' || sub.status !== 'active') {
+      return res.status(404).json({ error: 'Video is unavailable.' });
+    }
+
+    const totalBytes = Number(sub.videoTotalBytes || sub.compressedBytes || 0);
+    const chunkSize = Number(sub.videoChunkSize || VIDEO_CHUNK_SIZE);
+    const chunkCount = Number(sub.videoChunkCount || Math.ceil(totalBytes / chunkSize));
+    const mimeType = ALLOWED_VIDEO_MIMES.has(sub.videoMimeType) ? sub.videoMimeType : 'video/mp4';
+    const ext = mimeType === 'video/quicktime' ? 'mov' : 'mp4';
+
+    if (totalBytes <= 0 || chunkCount <= 0) {
+      return res.status(404).json({ error: 'Video stream metadata missing.' });
+    }
+
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+    res.setHeader('Content-Disposition', `inline; filename="cloutquest-${submissionId}.${ext}"`);
+
+    if (req.method === 'HEAD') {
+      res.setHeader('Content-Length', String(totalBytes));
+      return res.status(200).end();
+    }
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader && typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+      const [rawStart, rawEnd] = rangeHeader.replace(/^bytes=/, '').split('-');
+      const start = rawStart === '' ? 0 : Number.parseInt(rawStart, 10);
+      // Cap open-ended ranges to ~1.5 MB per response for instant mobile start & low memory usage
+      const maxWindowEnd = Math.min(totalBytes - 1, start + chunkSize * 2 - 1);
+      const parsedEnd = rawEnd === '' || rawEnd === undefined ? maxWindowEnd : Number.parseInt(rawEnd, 10);
+      const end = Math.min(totalBytes - 1, Math.min(parsedEnd, start + chunkSize * 3 - 1));
+
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= totalBytes) {
+        res.setHeader('Content-Range', `bytes */${totalBytes}`);
+        return res.status(416).end();
+      }
+
+      const firstChunk = Math.floor(start / chunkSize);
+      const lastChunk = Math.floor(end / chunkSize);
+      const refs = [];
+      for (let i = firstChunk; i <= lastChunk; i++) {
+        refs.push(db.collection('videoChunks').doc(`${submissionId}_${i}`));
+      }
+      const snaps = await db.getAll(...refs);
+      const buffers = [];
+      for (let idx = 0; idx < snaps.length; idx++) {
+        if (!snaps[idx].exists) return res.status(404).end();
+        const rawData = snaps[idx].data().data;
+        const buf = Buffer.isBuffer(rawData) ? rawData : Buffer.from(rawData);
+        const chunkIdx = firstChunk + idx;
+        const chunkGlobalStart = chunkIdx * chunkSize;
+        const sliceStart = Math.max(0, start - chunkGlobalStart);
+        const sliceEnd = Math.min(buf.length, end - chunkGlobalStart + 1);
+        if (sliceEnd > sliceStart) {
+          buffers.push(buf.subarray(sliceStart, sliceEnd));
+        }
+      }
+
+      const out = Buffer.concat(buffers);
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${start + out.length - 1}/${totalBytes}`);
+      res.setHeader('Content-Length', String(out.length));
+      return res.end(out);
+    }
+
+    // Full stream fallback when no Range header is sent
+    res.status(200);
+    res.setHeader('Content-Length', String(totalBytes));
+    for (let i = 0; i < chunkCount; i++) {
+      const snap = await db.collection('videoChunks').doc(`${submissionId}_${i}`).get();
+      if (!snap.exists) break;
+      const rawData = snap.data().data;
+      const buf = Buffer.isBuffer(rawData) ? rawData : Buffer.from(rawData);
+      res.write(buf);
+    }
+    return res.end();
+  } catch (err) {
+    console.error('Video stream error:', err);
+    if (!res.headersSent) return res.status(500).json({ error: 'Video stream failed.' });
+    return res.end();
+  }
+}
+
+app.head('/api/media/video/:submissionId', handleVideoStream);
+app.get('/api/media/video/:submissionId', handleVideoStream);
 
 // 6. Toggle Like on a Submission
 app.post('/api/submissions/:id/like', requireAuth, async (req, res) => {

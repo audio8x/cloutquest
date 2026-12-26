@@ -87,8 +87,15 @@
         "authorHandle": { "type": "string", "maxLength": 32 },
         "authorAvatar": { "type": "string", "maxLength": 350000 },
         "caption": { "type": "string", "maxLength": 280 },
-        "mediaType": { "type": "string", "enum": ["photo"] },
+        "mediaType": { "type": "string", "enum": ["photo", "video"] },
         "mediaDataUrl": { "type": "string", "maxLength": 360000 },
+        "videoUrl": { "type": "string", "maxLength": 200 },
+        "posterDataUrl": { "type": "string", "maxLength": 180000 },
+        "videoDurationSec": { "type": "number" },
+        "videoMimeType": { "type": "string", "enum": ["video/mp4", "video/quicktime"] },
+        "videoTotalBytes": { "type": "number" },
+        "videoChunkCount": { "type": "number" },
+        "videoChunkSize": { "type": "number" },
         "originalBytes": { "type": "number" },
         "compressedBytes": { "type": "number" },
         "teamId": { "type": "string", "maxLength": 128 },
@@ -99,7 +106,7 @@
         "status": { "type": "string", "enum": ["active", "hidden"] },
         "createdAt": { "type": "string" }
       },
-      "required": ["id", "challengeId", "category", "authorId", "caption", "mediaType", "mediaDataUrl", "status", "createdAt"]
+      "required": ["id", "challengeId", "category", "authorId", "caption", "mediaType", "status", "createdAt"]
     },
     "Comment": {
       "title": "Submission Comment",
@@ -266,6 +273,35 @@
         "createdAt": { "type": "string" }
       },
       "required": ["code", "inviterId", "usesCount", "createdAt"]
+    },
+    "VideoUploadSession": {
+      "title": "Video Upload Session",
+      "description": "Server-only chunked video upload session metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "challengeId": { "type": "string", "maxLength": 128 },
+        "mimeType": { "type": "string", "enum": ["video/mp4", "video/quicktime"] },
+        "totalBytes": { "type": "number" },
+        "durationSec": { "type": "number" },
+        "chunkCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["uploading", "completed"] },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "uid", "challengeId", "mimeType", "totalBytes", "durationSec", "chunkCount", "status", "createdAt"]
+    },
+    "VideoChunk": {
+      "title": "Permanent Video Binary Chunk",
+      "description": "Server-only 750 KB binary chunk of an uploaded MP4/MOV video.",
+      "type": "object",
+      "properties": {
+        "videoId": { "type": "string", "maxLength": 128 },
+        "index": { "type": "number" },
+        "byteLength": { "type": "number" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["videoId", "index", "byteLength", "createdAt"]
     }
   },
   "firestore": {
@@ -283,7 +319,7 @@
     },
     "/submissions/{submissionId}": {
       "schema": "Submission",
-      "description": "Compressed photo challenge entries for discovery feed and analytics."
+      "description": "Compressed photo and short video challenge entries for discovery feed and analytics."
     },
     "/comments/{commentId}": {
       "schema": "Comment",
@@ -324,6 +360,14 @@
     "/invites/{code}": {
       "schema": "Invite",
       "description": "Friend referral invite codes."
+    },
+    "/videoUploads/{uploadId}": {
+      "schema": "VideoUploadSession",
+      "description": "Server-only chunked video upload sessions (client read/write denied)."
+    },
+    "/videoChunks/{chunkId}": {
+      "schema": "VideoChunk",
+      "description": "Server-only permanent binary video chunks streamed via HTTP 206 byte ranges (client read/write denied)."
     }
   }
 }

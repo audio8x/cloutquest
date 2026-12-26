@@ -102,8 +102,14 @@ export interface Submission {
   authorHandle: string;
   authorAvatar?: string;
   caption: string;
-  mediaType: 'photo';
-  mediaDataUrl: string;
+  mediaType: 'photo' | 'video';
+  mediaDataUrl?: string;
+  videoUrl?: string;
+  posterDataUrl?: string;
+  videoDurationSec?: number;
+  videoMimeType?: string;
+  videoChunkCount?: number;
+  videoChunkSize?: number;
   originalBytes?: number;
   compressedBytes?: number;
   teamId?: string;

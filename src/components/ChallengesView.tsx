@@ -74,7 +74,7 @@ export const ChallengesView: React.FC<ChallengesViewProps> = ({
         <div>
           <h1 className="cq-h1">Creative Challenges</h1>
           <p className="cq-subtitle">
-            Complete Daily, Weekly, Community, and Sponsored photo challenges across 9 creative categories to earn XP.
+            Complete Daily, Weekly, Community, and Sponsored short video &amp; photo challenges across 9 creative categories to earn XP.
           </p>
         </div>
         <button id="create-challenge-btn" className="btn-glow" onClick={() => setShowCreate(true)}>

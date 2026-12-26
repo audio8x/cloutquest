@@ -88,6 +88,7 @@ export default function App() {
 
   const [showSubmitModal, setShowSubmitModal] = useState(false);
   const [submitChallengeId, setSubmitChallengeId] = useState<string | undefined>(undefined);
+  const [submitMode, setSubmitMode] = useState<'video' | 'photo'>('video');
   const [showNotifs, setShowNotifs] = useState(false);
   const [reportTarget, setReportTarget] = useState<{
     targetType: 'submission' | 'battle' | 'comment';
@@ -842,8 +843,9 @@ export default function App() {
               onReport={(targetType, targetId, targetAuthorId) =>
                 setReportTarget({ targetType, targetId, targetAuthorId })
               }
-              onOpenSubmitModal={() => {
+              onOpenSubmitModal={(mode = 'video') => {
                 setSubmitChallengeId(undefined);
+                setSubmitMode(mode);
                 setShowSubmitModal(true);
               }}
               onAdClick={handleAdClick}
@@ -857,6 +859,7 @@ export default function App() {
               isAdmin={isAdmin}
               onEnterChallenge={(c) => {
                 setSubmitChallengeId(c.id);
+                setSubmitMode(['Freestyle Rap', 'Dancing', 'Comedy', 'Music', 'Gaming'].includes(c.category) ? 'video' : 'photo');
                 setShowSubmitModal(true);
               }}
               onCreateChallenge={handleCreateChallenge}
@@ -948,14 +951,20 @@ export default function App() {
         </button>
       </nav>
 
-      {/* Submit Photo Entry Modal */}
+      {/* Submit Video or Photo Entry Modal */}
       {showSubmitModal && (
         <SubmitEntryModal
           challenges={challenges}
           myTeams={myTeams}
           initialChallengeId={submitChallengeId}
+          initialMode={submitMode}
           onClose={() => setShowSubmitModal(false)}
-          onSubmit={handleCreateSubmission}
+          onEnsureSignedIn={ensureSignedIn}
+          onSubmitPhoto={handleCreateSubmission}
+          onVideoPublished={(xpEarned) => {
+            notify(`Video published to the Discovery Feed! +${xpEarned} XP`);
+            setActiveTab('feed');
+          }}
         />
       )}
 

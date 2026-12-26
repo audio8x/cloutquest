@@ -15,9 +15,12 @@ rules_version = '2';
 // - /reports/{reportId}: Moderation report (id, targetType, targetId, targetAuthorId, reporterId, reporterName, reason, details, status, createdAt)
 // - /ads/{adId}: Optional sponsor ad placement (id, title, body, ctaText, targetUrl, sponsorName, placement, active, clicks, createdAt)
 // - /invites/{code}: Friend invite referral record (code, inviterId, inviterName, usesCount, createdAt)
+// - /videoUploads/{uploadId}: Server-only chunked MP4/MOV video upload session metadata
+// - /videoChunks/{chunkId}: Server-only permanent binary video chunks streamed via /api/media/video/:id
 //
 // Access Matrix:
-// - ALL collections deny client create/update/delete (`allow write: if false`) because server.js validates ID tokens, anti-bot checks, XP, streaks, counters, and moderation via firebase-admin.
+// - ALL collections deny client create/update/delete (`allow write: if false`) because server.js validates ID tokens, anti-bot checks, XP, streaks, counters, video chunk uploads, and moderation via firebase-admin.
+// - /videoUploads/{uploadId}, /videoChunks/{chunkId}: server-only (`allow read, write: if false`).
 // - /users/{uid}: get by owner or admin; list by admin only.
 // - /publicProfiles/{uid}, /comments/{commentId}, /battles/{battleId}, /teams/{teamId}: public discovery read (strictly PII-free).
 // - /challenges/{challengeId}: get/list if status == 'active', creator, or admin.
@@ -141,6 +144,15 @@ service cloud.firestore {
       allow get, list: if isAuthenticated()
         && (resource.data.inviterId == request.auth.uid || isAdmin());
       allow create, update, delete: if false;
+    }
+
+    // Server-managed video upload sessions and permanent binary video chunks (never accessible directly from clients)
+    match /videoUploads/{uploadId} {
+      allow read, write: if false;
+    }
+
+    match /videoChunks/{chunkId} {
+      allow read, write: if false;
     }
 
     // Default deny any unspecified paths

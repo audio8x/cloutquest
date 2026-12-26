@@ -328,7 +328,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <div className="cq-grid-3">
             {mySubmissions.map((s) => (
               <div key={s.id} style={{ borderRadius: 14, overflow: 'hidden', border: '1px solid rgba(255,255,255,0.1)', background: '#0a0a14' }}>
-                <img src={s.mediaDataUrl} alt={s.caption} style={{ width: '100%', height: 190, objectFit: 'cover' }} />
+                {s.mediaType === 'video' && s.videoUrl ? (
+                  <video
+                    src={s.videoUrl}
+                    poster={s.posterDataUrl || undefined}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    style={{ width: '100%', height: 220, objectFit: 'cover', background: '#000' }}
+                  />
+                ) : (
+                  <img src={s.mediaDataUrl} alt={s.caption} style={{ width: '100%', height: 190, objectFit: 'cover' }} />
+                )}
                 <div style={{ padding: 12 }}>
                   <span className="cq-pill purple">{s.category}</span>
                   <div style={{ fontWeight: 700, marginTop: 6, fontSize: '0.9rem' }}>{s.challengeTitle}</div>
