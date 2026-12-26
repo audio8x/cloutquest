@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "striped-broker-r4flp",
+    "production": "striped-broker-r4flp"
+  }
+}

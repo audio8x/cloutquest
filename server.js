@@ -1,0 +1,1480 @@
+import express from 'express';
+import compression from 'compression';
+import path from 'node:path';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { initializeApp, getApps } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+import { getFirestore, FieldValue } from 'firebase-admin/firestore';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const configPath = path.join(__dirname, 'firebase-applet-config.json');
+const firebaseConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+
+const adminApp = getApps().length
+  ? getApps()[0]
+  : initializeApp({ projectId: firebaseConfig.projectId });
+
+const adminAuth = getAuth(adminApp);
+const db = getFirestore(adminApp, firebaseConfig.firestoreDatabaseId);
+
+const OWNER_EMAIL = (process.env.OWNER_EMAIL || 'youngaudio2016@gmail.com').toLowerCase();
+
+const CATEGORIES = [
+  'Music',
+  'Freestyle Rap',
+  'Comedy',
+  'Fashion',
+  'Dancing',
+  'Gaming',
+  'Photography',
+  'Art',
+  'Creativity',
+];
+
+const BANNER_THEMES = ['obsidian-purple', 'cyber-blue', 'championship-gold', 'crimson-pulse'];
+
+const RANK_TIERS = [
+  { minLevel: 1, title: 'Rookie Contender' },
+  { minLevel: 3, title: 'Rising Challenger' },
+  { minLevel: 6, title: 'Neon Hustler' },
+  { minLevel: 10, title: 'Arena Ace' },
+  { minLevel: 15, title: 'Clout Architect' },
+  { minLevel: 22, title: 'Mythic Creator' },
+  { minLevel: 30, title: 'Hall of Fame Legend' },
+];
+
+function computeLevel(xp) {
+  const safeXp = Math.max(0, Number(xp) || 0);
+  const level = Math.floor(Math.sqrt(safeXp / 100)) + 1;
+  let rankTitle = RANK_TIERS[0].title;
+  for (const tier of RANK_TIERS) {
+    if (level >= tier.minLevel) rankTitle = tier.title;
+  }
+  return { level, rankTitle };
+}
+
+function sanitizeHandle(raw, fallbackUid) {
+  const base = String(raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, '')
+    .slice(0, 20);
+  if (base.length >= 3) return base;
+  return `player_${String(fallbackUid || '').slice(0, 6).toLowerCase()}`;
+}
+
+function generateInviteCode(uid) {
+  const hash = crypto.createHash('sha256').update(`${uid}-cloutquest-invite`).digest('hex');
+  return `CQ${hash.slice(0, 6).toUpperCase()}`;
+}
+
+function utcDateKey(date = new Date()) {
+  return date.toISOString().slice(0, 10);
+}
+
+function prevUtcDateKey(date = new Date()) {
+  const d = new Date(date.getTime() - 24 * 60 * 60 * 1000);
+  return d.toISOString().slice(0, 10);
+}
+
+function validateDataUrl(dataUrl, maxChars = 350000) {
+  if (typeof dataUrl !== 'string') return false;
+  if (dataUrl.length < 40 || dataUrl.length > maxChars) return false;
+  return /^data:image\/(webp|jpeg|jpg|png);base64,[A-Za-z0-9+/=]+$/.test(dataUrl);
+}
+
+// Per-user sliding window vote rate limiter (anti-bot protection)
+const voteBuckets = new Map();
+function checkVoteRateLimit(uid) {
+  const now = Date.now();
+  const windowMs = 60_000;
+  const maxVotes = 15;
+  const timestamps = (voteBuckets.get(uid) || []).filter((t) => now - t < windowMs);
+  if (timestamps.length >= maxVotes) {
+    return false;
+  }
+  timestamps.push(now);
+  voteBuckets.set(uid, timestamps);
+  return true;
+}
+
+async function createNotification(userId, type, message, actorName = 'CloutQuest') {
+  if (!userId) return;
+  const ref = db.collection('notifications').doc();
+  await ref.set({
+    id: ref.id,
+    userId,
+    type,
+    message: String(message).slice(0, 240),
+    actorName: String(actorName).slice(0, 60),
+    read: false,
+    createdAt: new Date().toISOString(),
+  });
+}
+
+async function grantXpAndBadges(uid, xpDelta, newBadgeIds = [], counterUpdates = {}) {
+  const profileRef = db.collection('publicProfiles').doc(uid);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(profileRef);
+    if (!snap.exists) return;
+    const data = snap.data() || {};
+    const nextXp = Math.max(0, (Number(data.xp) || 0) + xpDelta);
+    const nextWeeklyXp = Math.max(0, (Number(data.weeklyXp) || 0) + xpDelta);
+    const { level, rankTitle } = computeLevel(nextXp);
+    const existingBadges = Array.isArray(data.badges) ? data.badges : [];
+    const mergedBadges = Array.from(new Set([...existingBadges, ...newBadgeIds]));
+    const updates = {
+      xp: nextXp,
+      weeklyXp: nextWeeklyXp,
+      level,
+      rankTitle,
+      badges: mergedBadges,
+      updatedAt: new Date().toISOString(),
+    };
+    for (const [key, delta] of Object.entries(counterUpdates)) {
+      updates[key] = Math.max(0, (Number(data[key]) || 0) + delta);
+    }
+    tx.update(profileRef, updates);
+  });
+}
+
+async function requireAuth(req, res, next) {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!match) {
+      return res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    }
+    const decoded = await adminAuth.verifyIdToken(match[1]);
+    req.user = decoded;
+    const userDoc = await db.collection('users').doc(decoded.uid).get();
+    if (userDoc.exists && userDoc.data()?.suspended) {
+      return res.status(403).json({ error: 'Your account is currently suspended by moderation.' });
+    }
+    req.userAccount = userDoc.exists ? userDoc.data() : null;
+    return next();
+  } catch (err) {
+    console.error('Auth verification failed:', err.message);
+    return res.status(401).json({ error: 'Invalid or expired sign-in session. Please sign in again.' });
+  }
+}
+
+async function requireAdmin(req, res, next) {
+  const email = (req.user?.email || '').toLowerCase();
+  const role = req.userAccount?.role || (email === OWNER_EMAIL ? 'owner' : 'user');
+  if (role !== 'owner' && role !== 'admin') {
+    return res.status(403).json({ error: 'Owner or admin permission required.' });
+  }
+  return next();
+}
+
+const app = express();
+app.use(compression());
+app.use(express.json({ limit: '1mb' }));
+
+// Security headers
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, service: 'cloutquest', timestamp: new Date().toISOString() });
+});
+
+// 1. Bootstrap or sync user profile & handle referral invite code
+app.post('/api/auth/bootstrap', requireAuth, async (req, res) => {
+  try {
+    const { uid, email = '', name = '', picture = '' } = req.user;
+    const normalizedEmail = email.toLowerCase();
+    const isOwner = normalizedEmail === OWNER_EMAIL;
+    const incomingInvite = typeof req.body?.inviteCode === 'string'
+      ? req.body.inviteCode.trim().toUpperCase().slice(0, 24)
+      : '';
+
+    const userRef = db.collection('users').doc(uid);
+    const profileRef = db.collection('publicProfiles').doc(uid);
+    const now = new Date().toISOString();
+    const myInviteCode = generateInviteCode(uid);
+
+    let accountData;
+    let profileData;
+    let referralApplied = false;
+
+    const existingUser = await userRef.get();
+    const existingProfile = await profileRef.get();
+
+    if (!existingUser.exists) {
+      accountData = {
+        uid,
+        email: normalizedEmail,
+        role: isOwner ? 'owner' : 'user',
+        suspended: false,
+        lastCheckInDate: '',
+        inviteCode: myInviteCode,
+        redeemedInviteCode: '',
+        referredBy: '',
+        referralCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await userRef.set(accountData);
+      await db.collection('invites').doc(myInviteCode).set({
+        code: myInviteCode,
+        inviterId: uid,
+        inviterName: (name || normalizedEmail.split('@')[0] || 'Creator').slice(0, 60),
+        usesCount: 0,
+        createdAt: now,
+      });
+    } else {
+      accountData = existingUser.data();
+      const updates = { updatedAt: now };
+      if (isOwner && accountData.role !== 'owner') {
+        updates.role = 'owner';
+        accountData.role = 'owner';
+      }
+      if (!accountData.inviteCode) {
+        updates.inviteCode = myInviteCode;
+        accountData.inviteCode = myInviteCode;
+        await db.collection('invites').doc(myInviteCode).set({
+          code: myInviteCode,
+          inviterId: uid,
+          inviterName: (name || normalizedEmail.split('@')[0] || 'Creator').slice(0, 60),
+          usesCount: 0,
+          createdAt: now,
+        }, { merge: true });
+      }
+      await userRef.update(updates);
+    }
+
+    if (!existingProfile.exists) {
+      const displayName = (name || normalizedEmail.split('@')[0] || 'Challenger').slice(0, 60);
+      const handle = sanitizeHandle(displayName, uid);
+      profileData = {
+        uid,
+        displayName,
+        handle,
+        bio: 'Ready to dominate CloutQuest challenges.',
+        favoriteCategory: 'Creativity',
+        avatarUrl: typeof picture === 'string' && picture.startsWith('https://') ? picture : '',
+        bannerTheme: 'obsidian-purple',
+        xp: 100,
+        weeklyXp: 100,
+        level: 2,
+        rankTitle: computeLevel(100).rankTitle,
+        streakCount: 0,
+        longestStreak: 0,
+        badges: ['founder-member'],
+        followersCount: 0,
+        followingCount: 0,
+        entriesCount: 0,
+        votesCastCount: 0,
+        votesReceivedCount: 0,
+        likesReceivedCount: 0,
+        battleWins: 0,
+        battleLosses: 0,
+        isAdmin: accountData.role === 'owner' || accountData.role === 'admin',
+        updatedAt: now,
+      };
+      await profileRef.set(profileData);
+      await createNotification(
+        uid,
+        'welcome',
+        'Welcome to CloutQuest! You earned +100 Starter XP and the Arena Member badge.',
+        'CloutQuest'
+      );
+    } else {
+      profileData = existingProfile.data();
+      const shouldBeAdmin = accountData.role === 'owner' || accountData.role === 'admin';
+      if (Boolean(profileData.isAdmin) !== shouldBeAdmin) {
+        await profileRef.update({ isAdmin: shouldBeAdmin, updatedAt: now });
+        profileData.isAdmin = shouldBeAdmin;
+      }
+    }
+
+    // Apply referral code once for new accounts if valid and not self-referral
+    if (incomingInvite && !accountData.redeemedInviteCode && incomingInvite !== accountData.inviteCode) {
+      const inviteRef = db.collection('invites').doc(incomingInvite);
+      const inviteSnap = await inviteRef.get();
+      if (inviteSnap.exists) {
+        const inv = inviteSnap.data();
+        if (inv.inviterId && inv.inviterId !== uid) {
+          await userRef.update({
+            redeemedInviteCode: incomingInvite,
+            referredBy: inv.inviterId,
+            updatedAt: now,
+          });
+          await inviteRef.update({ usesCount: FieldValue.increment(1) });
+          await db.collection('users').doc(inv.inviterId).update({
+            referralCount: FieldValue.increment(1),
+            updatedAt: now,
+          });
+          await grantXpAndBadges(uid, 100, ['invited-challenger']);
+          await grantXpAndBadges(inv.inviterId, 100, ['squad-recruiter']);
+          await createNotification(
+            inv.inviterId,
+            'invite',
+            `${profileData.displayName} joined CloutQuest using your invite link! (+100 XP)`,
+            profileData.displayName
+          );
+          referralApplied = true;
+          const refreshed = await profileRef.get();
+          profileData = refreshed.data();
+          accountData.redeemedInviteCode = incomingInvite;
+        }
+      }
+    }
+
+    return res.json({ account: accountData, profile: profileData, referralApplied });
+  } catch (err) {
+    console.error('Bootstrap error:', err);
+    return res.status(500).json({ error: 'Failed to initialize player profile.' });
+  }
+});
+
+// 2. Customize user profile
+app.patch('/api/profile', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const { displayName, handle, bio, favoriteCategory, bannerTheme, avatarUrl } = req.body || {};
+    const updates = { updatedAt: new Date().toISOString() };
+
+    if (typeof displayName === 'string') {
+      const trimmed = displayName.trim();
+      if (trimmed.length < 2 || trimmed.length > 60) {
+        return res.status(400).json({ error: 'Display name must be 2 to 60 characters.' });
+      }
+      updates.displayName = trimmed;
+    }
+    if (typeof handle === 'string') {
+      const clean = handle.trim().toLowerCase().replace(/^@/, '');
+      if (!/^[a-z0-9_]{3,24}$/.test(clean)) {
+        return res.status(400).json({ error: 'Handle must be 3-24 lowercase letters, numbers, or underscores.' });
+      }
+      const dupSnap = await db.collection('publicProfiles').where('handle', '==', clean).limit(2).get();
+      const taken = dupSnap.docs.some((d) => d.id !== uid);
+      if (taken) {
+        return res.status(409).json({ error: `Handle @${clean} is already taken.` });
+      }
+      updates.handle = clean;
+    }
+    if (typeof bio === 'string') {
+      updates.bio = bio.trim().slice(0, 240);
+    }
+    if (typeof favoriteCategory === 'string' && CATEGORIES.includes(favoriteCategory)) {
+      updates.favoriteCategory = favoriteCategory;
+    }
+    if (typeof bannerTheme === 'string' && BANNER_THEMES.includes(bannerTheme)) {
+      updates.bannerTheme = bannerTheme;
+    }
+    if (typeof avatarUrl === 'string' && avatarUrl.length > 0) {
+      if (avatarUrl.startsWith('https://') && avatarUrl.length <= 500) {
+        updates.avatarUrl = avatarUrl;
+      } else if (validateDataUrl(avatarUrl, 260000)) {
+        updates.avatarUrl = avatarUrl;
+      } else {
+        return res.status(400).json({ error: 'Avatar image must be compressed under 250 KB.' });
+      }
+    }
+
+    await db.collection('publicProfiles').doc(uid).update(updates);
+    const updated = await db.collection('publicProfiles').doc(uid).get();
+    return res.json({ profile: updated.data() });
+  } catch (err) {
+    console.error('Profile update error:', err);
+    return res.status(500).json({ error: 'Could not save profile changes.' });
+  }
+});
+
+// 3. Daily login streak claim
+app.post('/api/streak/claim', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const today = utcDateKey();
+    const yesterday = prevUtcDateKey();
+    const userRef = db.collection('users').doc(uid);
+    const profileRef = db.collection('publicProfiles').doc(uid);
+
+    const result = await db.runTransaction(async (tx) => {
+      const [uSnap, pSnap] = await Promise.all([tx.get(userRef), tx.get(profileRef)]);
+      if (!uSnap.exists || !pSnap.exists) {
+        throw new Error('PROFILE_NOT_READY');
+      }
+      const u = uSnap.data();
+      const p = pSnap.data();
+      if (u.lastCheckInDate === today) {
+        return { alreadyClaimed: true, streakCount: p.streakCount || 1, xpEarned: 0 };
+      }
+      const nextStreak = u.lastCheckInDate === yesterday ? (Number(p.streakCount) || 0) + 1 : 1;
+      const longestStreak = Math.max(Number(p.longestStreak) || 0, nextStreak);
+      const xpEarned = 50 + Math.min(nextStreak * 10, 100);
+      const nextXp = (Number(p.xp) || 0) + xpEarned;
+      const nextWeeklyXp = (Number(p.weeklyXp) || 0) + xpEarned;
+      const { level, rankTitle } = computeLevel(nextXp);
+      const badges = new Set(Array.isArray(p.badges) ? p.badges : []);
+      if (nextStreak >= 3) badges.add('streak-3');
+      if (nextStreak >= 7) badges.add('streak-7');
+      const now = new Date().toISOString();
+
+      tx.update(userRef, { lastCheckInDate: today, updatedAt: now });
+      tx.update(profileRef, {
+        streakCount: nextStreak,
+        longestStreak,
+        xp: nextXp,
+        weeklyXp: nextWeeklyXp,
+        level,
+        rankTitle,
+        badges: Array.from(badges),
+        updatedAt: now,
+      });
+      return { alreadyClaimed: false, streakCount: nextStreak, xpEarned, level };
+    });
+
+    if (!result.alreadyClaimed) {
+      await createNotification(
+        uid,
+        'streak',
+        `Day ${result.streakCount} streak claimed! You earned +${result.xpEarned} XP.`,
+        'CloutQuest'
+      );
+    }
+    return res.json(result);
+  } catch (err) {
+    console.error('Streak claim error:', err);
+    return res.status(500).json({ error: 'Unable to claim daily streak.' });
+  }
+});
+
+// 4. Create Challenge (Community, Daily, Weekly, or Sponsored Request)
+app.post('/api/challenges', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const isAdmin = req.userAccount?.role === 'owner' || req.userAccount?.role === 'admin';
+    const { title, description, category, type = 'community', sponsorName = '', durationDays = 7 } = req.body || {};
+
+    const cleanTitle = String(title || '').trim();
+    const cleanDesc = String(description || '').trim();
+    if (cleanTitle.length < 4 || cleanTitle.length > 100) {
+      return res.status(400).json({ error: 'Challenge title must be 4 to 100 characters.' });
+    }
+    if (cleanDesc.length < 10 || cleanDesc.length > 600) {
+      return res.status(400).json({ error: 'Challenge description must be 10 to 600 characters.' });
+    }
+    if (!CATEGORIES.includes(category)) {
+      return res.status(400).json({ error: 'Select one of the 9 valid challenge categories.' });
+    }
+
+    const allowedTypes = isAdmin ? ['daily', 'weekly', 'community', 'sponsored'] : ['community', 'sponsored'];
+    const finalType = allowedTypes.includes(type) ? type : 'community';
+    const status = finalType === 'sponsored' && !isAdmin ? 'pending_approval' : 'active';
+    const xpReward = finalType === 'daily' ? 120 : finalType === 'weekly' ? 200 : finalType === 'sponsored' ? 250 : 100;
+    const days = Math.min(Math.max(Number(durationDays) || (finalType === 'daily' ? 1 : 7), 1), 30);
+
+    const profileSnap = await db.collection('publicProfiles').doc(uid).get();
+    const profile = profileSnap.data() || {};
+
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + days * 24 * 60 * 60 * 1000).toISOString();
+    const ref = db.collection('challenges').doc();
+    const challenge = {
+      id: ref.id,
+      title: cleanTitle,
+      description: cleanDesc,
+      category,
+      type: finalType,
+      status,
+      xpReward,
+      sponsorName: finalType === 'sponsored' ? String(sponsorName || profile.displayName || 'Partner').trim().slice(0, 80) : '',
+      creatorId: uid,
+      creatorName: profile.displayName || 'Creator',
+      creatorHandle: profile.handle || 'creator',
+      entriesCount: 0,
+      expiresAt,
+      createdAt: now.toISOString(),
+    };
+
+    await ref.set(challenge);
+    if (status === 'active') {
+      await grantXpAndBadges(uid, 150, ['challenge-architect']);
+    }
+
+    return res.status(201).json({ challenge });
+  } catch (err) {
+    console.error('Create challenge error:', err);
+    return res.status(500).json({ error: 'Failed to create challenge.' });
+  }
+});
+
+// 5. Submit Photo Entry to a Challenge
+app.post('/api/submissions', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const {
+      challengeId,
+      caption,
+      mediaDataUrl,
+      originalBytes = 0,
+      compressedBytes = 0,
+      teamId = '',
+    } = req.body || {};
+
+    if (typeof challengeId !== 'string' || !challengeId) {
+      return res.status(400).json({ error: 'Please choose an active challenge.' });
+    }
+    const cleanCaption = String(caption || '').trim();
+    if (cleanCaption.length < 2 || cleanCaption.length > 280) {
+      return res.status(400).json({ error: 'Caption must be 2 to 280 characters.' });
+    }
+    if (!validateDataUrl(mediaDataUrl, 360000)) {
+      return res.status(400).json({ error: 'Photo must be compressed to WebP/JPEG/PNG under 350 KB.' });
+    }
+
+    const challengeRef = db.collection('challenges').doc(challengeId);
+    const challengeSnap = await challengeRef.get();
+    if (!challengeSnap.exists) {
+      return res.status(404).json({ error: 'Challenge not found.' });
+    }
+    const challenge = challengeSnap.data();
+    if (challenge.status !== 'active') {
+      return res.status(400).json({ error: 'This challenge is not currently accepting entries.' });
+    }
+
+    let validTeamId = '';
+    if (typeof teamId === 'string' && teamId.trim()) {
+      const tSnap = await db.collection('teams').doc(teamId.trim()).get();
+      if (tSnap.exists && Array.isArray(tSnap.data()?.memberIds) && tSnap.data().memberIds.includes(uid)) {
+        validTeamId = tSnap.id;
+      }
+    }
+
+    const profileSnap = await db.collection('publicProfiles').doc(uid).get();
+    const profile = profileSnap.data() || {};
+
+    const subRef = db.collection('submissions').doc();
+    const now = new Date().toISOString();
+    const submission = {
+      id: subRef.id,
+      challengeId: challenge.id,
+      challengeTitle: challenge.title,
+      category: challenge.category,
+      authorId: uid,
+      authorName: profile.displayName || 'Creator',
+      authorHandle: profile.handle || 'creator',
+      authorAvatar: profile.avatarUrl || '',
+      caption: cleanCaption,
+      mediaType: 'photo',
+      mediaDataUrl,
+      originalBytes: Math.max(0, Number(originalBytes) || 0),
+      compressedBytes: Math.max(0, Number(compressedBytes) || mediaDataUrl.length),
+      teamId: validTeamId,
+      likeCount: 0,
+      voteCount: 0,
+      commentCount: 0,
+      shareCount: 0,
+      status: 'active',
+      createdAt: now,
+    };
+
+    await subRef.set(submission);
+    await challengeRef.update({ entriesCount: FieldValue.increment(1) });
+
+    const xpEarned = Number(challenge.xpReward) || 100;
+    await grantXpAndBadges(uid, xpEarned, ['first-drop'], { entriesCount: 1 });
+
+    if (validTeamId) {
+      await db.collection('teams').doc(validTeamId).update({
+        teamXp: FieldValue.increment(xpEarned),
+        submissionsCount: FieldValue.increment(1),
+      });
+    }
+
+    if (challenge.creatorId && challenge.creatorId !== uid) {
+      await createNotification(
+        challenge.creatorId,
+        'entry',
+        `${profile.displayName || 'A creator'} submitted an entry to "${challenge.title}"!`,
+        profile.displayName || 'Creator'
+      );
+    }
+
+    return res.status(201).json({ submission, xpEarned });
+  } catch (err) {
+    console.error('Submission error:', err);
+    return res.status(500).json({ error: 'Failed to publish submission.' });
+  }
+});
+
+// 6. Toggle Like on a Submission
+app.post('/api/submissions/:id/like', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const submissionId = req.params.id;
+    const subRef = db.collection('submissions').doc(submissionId);
+    const likeRef = db.collection('likes').doc(`${submissionId}_${uid}`);
+
+    const outcome = await db.runTransaction(async (tx) => {
+      const [subSnap, likeSnap] = await Promise.all([tx.get(subRef), tx.get(likeRef)]);
+      if (!subSnap.exists) throw new Error('NOT_FOUND');
+      const sub = subSnap.data();
+      if (likeSnap.exists) {
+        tx.delete(likeRef);
+        tx.update(subRef, { likeCount: Math.max(0, (Number(sub.likeCount) || 1) - 1) });
+        return { liked: false, authorId: sub.authorId, challengeTitle: sub.challengeTitle };
+      }
+      tx.set(likeRef, {
+        id: likeRef.id,
+        submissionId,
+        userId: uid,
+        createdAt: new Date().toISOString(),
+      });
+      tx.update(subRef, { likeCount: (Number(sub.likeCount) || 0) + 1 });
+      return { liked: true, authorId: sub.authorId, challengeTitle: sub.challengeTitle };
+    });
+
+    if (outcome.liked && outcome.authorId && outcome.authorId !== uid) {
+      const actor = (await db.collection('publicProfiles').doc(uid).get()).data() || {};
+      await grantXpAndBadges(outcome.authorId, 10, [], { likesReceivedCount: 1 });
+      await createNotification(
+        outcome.authorId,
+        'like',
+        `${actor.displayName || 'Someone'} liked your entry in "${outcome.challengeTitle}".`,
+        actor.displayName || 'Creator'
+      );
+    } else if (!outcome.liked && outcome.authorId && outcome.authorId !== uid) {
+      await grantXpAndBadges(outcome.authorId, 0, [], { likesReceivedCount: -1 });
+    }
+
+    return res.json({ liked: outcome.liked });
+  } catch (err) {
+    if (err.message === 'NOT_FOUND') return res.status(404).json({ error: 'Submission not found.' });
+    console.error('Like error:', err);
+    return res.status(500).json({ error: 'Failed to update like.' });
+  }
+});
+
+// 7. Add Comment to a Submission
+app.post('/api/submissions/:id/comments', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const submissionId = req.params.id;
+    const body = String(req.body?.body || '').trim();
+    if (body.length < 1 || body.length > 300) {
+      return res.status(400).json({ error: 'Comment must be 1 to 300 characters.' });
+    }
+
+    const subRef = db.collection('submissions').doc(submissionId);
+    const subSnap = await subRef.get();
+    if (!subSnap.exists) return res.status(404).json({ error: 'Submission not found.' });
+    const sub = subSnap.data();
+
+    const profile = (await db.collection('publicProfiles').doc(uid).get()).data() || {};
+    const cRef = db.collection('comments').doc();
+    const comment = {
+      id: cRef.id,
+      submissionId,
+      authorId: uid,
+      authorName: profile.displayName || 'Creator',
+      authorHandle: profile.handle || 'creator',
+      body,
+      createdAt: new Date().toISOString(),
+    };
+    await cRef.set(comment);
+    await subRef.update({ commentCount: FieldValue.increment(1) });
+    await grantXpAndBadges(uid, 5, []);
+
+    if (sub.authorId && sub.authorId !== uid) {
+      await createNotification(
+        sub.authorId,
+        'comment',
+        `${comment.authorName} commented: "${body.slice(0, 70)}"`,
+        comment.authorName
+      );
+    }
+    return res.status(201).json({ comment });
+  } catch (err) {
+    console.error('Comment error:', err);
+    return res.status(500).json({ error: 'Failed to post comment.' });
+  }
+});
+
+// 8. Record Share Count
+app.post('/api/submissions/:id/share', async (req, res) => {
+  try {
+    const subRef = db.collection('submissions').doc(req.params.id);
+    const snap = await subRef.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Submission not found.' });
+    await subRef.update({ shareCount: FieldValue.increment(1) });
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('Share error:', err);
+    return res.status(500).json({ error: 'Failed to record share.' });
+  }
+});
+
+// 9. Anti-Bot Protected Community Voting (Submissions & 1v1 Battles)
+app.post('/api/votes', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const { targetType, targetId, choice = 'upvote', dwellMs = 0, honeypot = '', interactionProof = '' } = req.body || {};
+
+    // Anti-bot checks
+    if (String(honeypot).trim() !== '') {
+      return res.status(400).json({ error: 'Automated vote rejected by anti-bot protection.' });
+    }
+    if (Number(dwellMs) < 1200 || !/^cq_[a-z0-9]{6,}$/i.test(String(interactionProof))) {
+      return res.status(429).json({ error: 'Please inspect the entry briefly before voting (anti-bot check).' });
+    }
+    if (!checkVoteRateLimit(uid)) {
+      return res.status(429).json({ error: 'Voting rate limit reached. Please wait a minute.' });
+    }
+    if (!['submission', 'battle'].includes(targetType) || !targetId) {
+      return res.status(400).json({ error: 'Invalid vote target.' });
+    }
+
+    const voteDocId = `${targetType}_${targetId}_${uid}`;
+    const voteRef = db.collection('votes').doc(voteDocId);
+
+    if (targetType === 'submission') {
+      const subRef = db.collection('submissions').doc(targetId);
+      const outcome = await db.runTransaction(async (tx) => {
+        const [subSnap, vSnap] = await Promise.all([tx.get(subRef), tx.get(voteRef)]);
+        if (!subSnap.exists) throw new Error('NOT_FOUND');
+        if (vSnap.exists) throw new Error('ALREADY_VOTED');
+        const sub = subSnap.data();
+        if (sub.authorId === uid) throw new Error('SELF_VOTE');
+        tx.set(voteRef, {
+          id: voteDocId,
+          targetType: 'submission',
+          targetId,
+          choice: 'upvote',
+          voterId: uid,
+          createdAt: new Date().toISOString(),
+        });
+        tx.update(subRef, { voteCount: (Number(sub.voteCount) || 0) + 1 });
+        return { authorId: sub.authorId, challengeTitle: sub.challengeTitle };
+      });
+
+      const voterSnap = await db.collection('publicProfiles').doc(uid).get();
+      const voterVotes = (Number(voterSnap.data()?.votesCastCount) || 0) + 1;
+      const voterBadges = voterVotes >= 5 ? ['crowd-judge'] : [];
+      await grantXpAndBadges(uid, 10, voterBadges, { votesCastCount: 1 });
+      await grantXpAndBadges(outcome.authorId, 25, [], { votesReceivedCount: 1 });
+      await createNotification(
+        outcome.authorId,
+        'vote',
+        `Your entry in "${outcome.challengeTitle}" earned a verified community vote! (+25 XP)`,
+        voterSnap.data()?.displayName || 'Voter'
+      );
+      return res.json({ voted: true, xpEarned: 10 });
+    }
+
+    // 1v1 Battle Vote
+    if (!['challenger', 'opponent'].includes(choice)) {
+      return res.status(400).json({ error: 'Choose challenger or opponent to vote.' });
+    }
+    const battleRef = db.collection('battles').doc(targetId);
+    const battleOutcome = await db.runTransaction(async (tx) => {
+      const [bSnap, vSnap] = await Promise.all([tx.get(battleRef), tx.get(voteRef)]);
+      if (!bSnap.exists) throw new Error('NOT_FOUND');
+      if (vSnap.exists) throw new Error('ALREADY_VOTED');
+      const b = bSnap.data();
+      if (b.status !== 'active') throw new Error('BATTLE_NOT_ACTIVE');
+      if (b.challengerId === uid || b.opponentId === uid) throw new Error('SELF_VOTE');
+
+      tx.set(voteRef, {
+        id: voteDocId,
+        targetType: 'battle',
+        targetId,
+        choice,
+        voterId: uid,
+        createdAt: new Date().toISOString(),
+      });
+      const field = choice === 'challenger' ? 'challengerVotes' : 'opponentVotes';
+      tx.update(battleRef, { [field]: (Number(b[field]) || 0) + 1 });
+      return {
+        votedForUid: choice === 'challenger' ? b.challengerId : b.opponentId,
+        title: b.title,
+      };
+    });
+
+    const voterSnap = await db.collection('publicProfiles').doc(uid).get();
+    const voterVotes = (Number(voterSnap.data()?.votesCastCount) || 0) + 1;
+    await grantXpAndBadges(uid, 10, voterVotes >= 5 ? ['crowd-judge'] : [], { votesCastCount: 1 });
+    await grantXpAndBadges(battleOutcome.votedForUid, 20, [], { votesReceivedCount: 1 });
+    await createNotification(
+      battleOutcome.votedForUid,
+      'battle_vote',
+      `You scored a community battle vote in "${battleOutcome.title}"! (+20 XP)`,
+      voterSnap.data()?.displayName || 'Judge'
+    );
+    return res.json({ voted: true, choice, xpEarned: 10 });
+  } catch (err) {
+    if (err.message === 'NOT_FOUND') return res.status(404).json({ error: 'Target not found.' });
+    if (err.message === 'ALREADY_VOTED') return res.status(409).json({ error: 'You already cast your verified vote here.' });
+    if (err.message === 'SELF_VOTE') return res.status(400).json({ error: 'You cannot vote on your own entry or battle.' });
+    if (err.message === 'BATTLE_NOT_ACTIVE') return res.status(400).json({ error: 'Voting opens once both contenders have entered.' });
+    console.error('Vote error:', err);
+    return res.status(500).json({ error: 'Vote could not be recorded.' });
+  }
+});
+
+// 10. Follow / Unfollow Creator
+app.post('/api/follows', requireAuth, async (req, res) => {
+  try {
+    const followerId = req.user.uid;
+    const followingId = String(req.body?.targetUid || '').trim();
+    if (!followingId || followingId === followerId) {
+      return res.status(400).json({ error: 'Cannot follow yourself.' });
+    }
+    const followRef = db.collection('follows').doc(`${followerId}_${followingId}`);
+    const followerProfileRef = db.collection('publicProfiles').doc(followerId);
+    const targetProfileRef = db.collection('publicProfiles').doc(followingId);
+
+    const outcome = await db.runTransaction(async (tx) => {
+      const [fSnap, followerSnap, targetSnap] = await Promise.all([
+        tx.get(followRef),
+        tx.get(followerProfileRef),
+        tx.get(targetProfileRef),
+      ]);
+      if (!targetSnap.exists) throw new Error('NOT_FOUND');
+      const fData = followerSnap.data() || {};
+      const tData = targetSnap.data() || {};
+
+      if (fSnap.exists) {
+        tx.delete(followRef);
+        tx.update(followerProfileRef, { followingCount: Math.max(0, (Number(fData.followingCount) || 1) - 1) });
+        tx.update(targetProfileRef, { followersCount: Math.max(0, (Number(tData.followersCount) || 1) - 1) });
+        return { following: false };
+      }
+
+      const nextFollowing = (Number(fData.followingCount) || 0) + 1;
+      const badges = new Set(Array.isArray(fData.badges) ? fData.badges : []);
+      if (nextFollowing >= 3) badges.add('social-spark');
+      tx.set(followRef, {
+        id: followRef.id,
+        followerId,
+        followingId,
+        createdAt: new Date().toISOString(),
+      });
+      tx.update(followerProfileRef, {
+        followingCount: nextFollowing,
+        badges: Array.from(badges),
+      });
+      tx.update(targetProfileRef, {
+        followersCount: (Number(tData.followersCount) || 0) + 1,
+      });
+      return { following: true, actorName: fData.displayName || 'A creator' };
+    });
+
+    if (outcome.following) {
+      await createNotification(
+        followingId,
+        'follow',
+        `${outcome.actorName} started following your CloutQuest profile.`,
+        outcome.actorName
+      );
+    }
+    return res.json({ following: outcome.following });
+  } catch (err) {
+    if (err.message === 'NOT_FOUND') return res.status(404).json({ error: 'Creator profile not found.' });
+    console.error('Follow error:', err);
+    return res.status(500).json({ error: 'Could not update follow status.' });
+  }
+});
+
+// 11. One-on-One Creator Battles
+app.post('/api/battles', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const { title, category, caption, mediaDataUrl } = req.body || {};
+    const cleanTitle = String(title || '').trim();
+    const cleanCaption = String(caption || '').trim();
+    if (cleanTitle.length < 4 || cleanTitle.length > 100) {
+      return res.status(400).json({ error: 'Battle title must be 4 to 100 characters.' });
+    }
+    if (!CATEGORIES.includes(category)) {
+      return res.status(400).json({ error: 'Choose a valid category.' });
+    }
+    if (!validateDataUrl(mediaDataUrl, 360000)) {
+      return res.status(400).json({ error: 'Battle entry photo must be compressed under 350 KB.' });
+    }
+
+    const profile = (await db.collection('publicProfiles').doc(uid).get()).data() || {};
+    const ref = db.collection('battles').doc();
+    const now = new Date();
+    const battle = {
+      id: ref.id,
+      title: cleanTitle,
+      category,
+      status: 'open',
+      challengerId: uid,
+      challengerName: profile.displayName || 'Challenger',
+      challengerHandle: profile.handle || 'challenger',
+      challengerCaption: cleanCaption.slice(0, 220),
+      challengerMedia: mediaDataUrl,
+      challengerVotes: 0,
+      opponentId: '',
+      opponentName: '',
+      opponentHandle: '',
+      opponentCaption: '',
+      opponentMedia: '',
+      opponentVotes: 0,
+      winnerId: '',
+      xpPrize: 250,
+      endsAt: new Date(now.getTime() + 48 * 60 * 60 * 1000).toISOString(),
+      createdAt: now.toISOString(),
+    };
+    await ref.set(battle);
+    await grantXpAndBadges(uid, 75, ['battle-contender']);
+    return res.status(201).json({ battle });
+  } catch (err) {
+    console.error('Create battle error:', err);
+    return res.status(500).json({ error: 'Failed to launch 1v1 battle.' });
+  }
+});
+
+app.post('/api/battles/:id/accept', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const { caption = '', mediaDataUrl } = req.body || {};
+    if (!validateDataUrl(mediaDataUrl, 360000)) {
+      return res.status(400).json({ error: 'Battle response photo must be compressed under 350 KB.' });
+    }
+    const battleRef = db.collection('battles').doc(req.params.id);
+    const profile = (await db.collection('publicProfiles').doc(uid).get()).data() || {};
+
+    const updatedBattle = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(battleRef);
+      if (!snap.exists) throw new Error('NOT_FOUND');
+      const b = snap.data();
+      if (b.status !== 'open') throw new Error('ALREADY_MATCHED');
+      if (b.challengerId === uid) throw new Error('SELF_BATTLE');
+
+      const updates = {
+        status: 'active',
+        opponentId: uid,
+        opponentName: profile.displayName || 'Opponent',
+        opponentHandle: profile.handle || 'opponent',
+        opponentCaption: String(caption).trim().slice(0, 220),
+        opponentMedia: mediaDataUrl,
+        endsAt: new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString(),
+      };
+      tx.update(battleRef, updates);
+      return { ...b, ...updates };
+    });
+
+    await grantXpAndBadges(uid, 75, ['battle-contender']);
+    await createNotification(
+      updatedBattle.challengerId,
+      'battle',
+      `${updatedBattle.opponentName} accepted your 1v1 battle "${updatedBattle.title}"! Voting is LIVE.`,
+      updatedBattle.opponentName
+    );
+    return res.json({ battle: updatedBattle });
+  } catch (err) {
+    if (err.message === 'NOT_FOUND') return res.status(404).json({ error: 'Battle not found.' });
+    if (err.message === 'ALREADY_MATCHED') return res.status(409).json({ error: 'This battle already has an opponent.' });
+    if (err.message === 'SELF_BATTLE') return res.status(400).json({ error: 'You cannot accept your own battle.' });
+    console.error('Accept battle error:', err);
+    return res.status(500).json({ error: 'Could not accept battle.' });
+  }
+});
+
+app.post('/api/battles/:id/resolve', requireAuth, async (req, res) => {
+  try {
+    const isAdmin = req.userAccount?.role === 'owner' || req.userAccount?.role === 'admin';
+    const battleRef = db.collection('battles').doc(req.params.id);
+    const snap = await battleRef.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Battle not found.' });
+    const b = snap.data();
+    if (b.status !== 'active') return res.status(400).json({ error: 'Only active battles can be resolved.' });
+
+    const expired = new Date(b.endsAt).getTime() <= Date.now();
+    if (!expired && !isAdmin) {
+      return res.status(403).json({ error: 'Battle can be finalized once the timer ends (or by an admin).' });
+    }
+
+    const cVotes = Number(b.challengerVotes) || 0;
+    const oVotes = Number(b.opponentVotes) || 0;
+    let winnerId = 'draw';
+    if (cVotes > oVotes) winnerId = b.challengerId;
+    else if (oVotes > cVotes) winnerId = b.opponentId;
+
+    await battleRef.update({ status: 'completed', winnerId });
+    if (winnerId === 'draw') {
+      await grantXpAndBadges(b.challengerId, 100, []);
+      await grantXpAndBadges(b.opponentId, 100, []);
+    } else {
+      const loserId = winnerId === b.challengerId ? b.opponentId : b.challengerId;
+      await grantXpAndBadges(winnerId, b.xpPrize || 250, ['battle-victor'], { battleWins: 1 });
+      await grantXpAndBadges(loserId, 50, [], { battleLosses: 1 });
+      await createNotification(winnerId, 'battle_win', `Victory! You won "${b.title}" (+${b.xpPrize || 250} XP)!`, 'CloutQuest');
+    }
+    return res.json({ winnerId });
+  } catch (err) {
+    console.error('Resolve battle error:', err);
+    return res.status(500).json({ error: 'Could not resolve battle.' });
+  }
+});
+
+// 12. Multiplayer Team Challenges (Squads)
+app.post('/api/teams', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const { name, tag, category, motto = '' } = req.body || {};
+    const cleanName = String(name || '').trim();
+    const cleanTag = String(tag || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    if (cleanName.length < 3 || cleanName.length > 50) {
+      return res.status(400).json({ error: 'Team name must be 3 to 50 characters.' });
+    }
+    if (cleanTag.length < 2) {
+      return res.status(400).json({ error: 'Team tag must be 2 to 6 uppercase letters/numbers.' });
+    }
+    if (!CATEGORIES.includes(category)) {
+      return res.status(400).json({ error: 'Choose a valid focus category.' });
+    }
+
+    const profile = (await db.collection('publicProfiles').doc(uid).get()).data() || {};
+    const ref = db.collection('teams').doc();
+    const team = {
+      id: ref.id,
+      name: cleanName,
+      tag: cleanTag,
+      category,
+      motto: String(motto).trim().slice(0, 140),
+      captainId: uid,
+      captainName: profile.displayName || 'Captain',
+      memberIds: [uid],
+      memberNames: [profile.displayName || 'Captain'],
+      maxMembers: 5,
+      teamXp: 120,
+      submissionsCount: 0,
+      createdAt: new Date().toISOString(),
+    };
+    await ref.set(team);
+    await grantXpAndBadges(uid, 120, ['squad-player']);
+    return res.status(201).json({ team });
+  } catch (err) {
+    console.error('Create team error:', err);
+    return res.status(500).json({ error: 'Failed to create team.' });
+  }
+});
+
+app.post('/api/teams/:id/join', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const teamRef = db.collection('teams').doc(req.params.id);
+    const profile = (await db.collection('publicProfiles').doc(uid).get()).data() || {};
+
+    const team = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(teamRef);
+      if (!snap.exists) throw new Error('NOT_FOUND');
+      const t = snap.data();
+      const memberIds = Array.isArray(t.memberIds) ? t.memberIds : [];
+      if (memberIds.includes(uid)) throw new Error('ALREADY_MEMBER');
+      if (memberIds.length >= (t.maxMembers || 5)) throw new Error('TEAM_FULL');
+      const nextIds = [...memberIds, uid];
+      const nextNames = [...(Array.isArray(t.memberNames) ? t.memberNames : []), profile.displayName || 'Creator'];
+      tx.update(teamRef, { memberIds: nextIds, memberNames: nextNames, teamXp: (Number(t.teamXp) || 0) + 50 });
+      return { ...t, memberIds: nextIds, memberNames: nextNames };
+    });
+
+    await grantXpAndBadges(uid, 80, ['squad-player']);
+    await createNotification(
+      team.captainId,
+      'team',
+      `${profile.displayName || 'A player'} joined your squad [${team.tag}] ${team.name}!`,
+      profile.displayName || 'Player'
+    );
+    return res.json({ team });
+  } catch (err) {
+    if (err.message === 'NOT_FOUND') return res.status(404).json({ error: 'Team not found.' });
+    if (err.message === 'ALREADY_MEMBER') return res.status(409).json({ error: 'You are already on this team.' });
+    if (err.message === 'TEAM_FULL') return res.status(400).json({ error: 'This team is already full (5/5).' });
+    console.error('Join team error:', err);
+    return res.status(500).json({ error: 'Could not join team.' });
+  }
+});
+
+app.post('/api/teams/:id/leave', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const teamRef = db.collection('teams').doc(req.params.id);
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(teamRef);
+      if (!snap.exists) throw new Error('NOT_FOUND');
+      const t = snap.data();
+      const idx = (t.memberIds || []).indexOf(uid);
+      if (idx === -1) return;
+      const nextIds = t.memberIds.filter((id) => id !== uid);
+      const nextNames = (t.memberNames || []).filter((_, i) => i !== idx);
+      if (nextIds.length === 0) {
+        tx.delete(teamRef);
+      } else {
+        const updates = { memberIds: nextIds, memberNames: nextNames };
+        if (t.captainId === uid) {
+          updates.captainId = nextIds[0];
+          updates.captainName = nextNames[0] || 'Captain';
+        }
+        tx.update(teamRef, updates);
+      }
+    });
+    return res.json({ left: true });
+  } catch (err) {
+    if (err.message === 'NOT_FOUND') return res.status(404).json({ error: 'Team not found.' });
+    console.error('Leave team error:', err);
+    return res.status(500).json({ error: 'Could not leave team.' });
+  }
+});
+
+// 13. Notifications Mark All Read
+app.post('/api/notifications/read', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const snap = await db.collection('notifications').where('userId', '==', uid).where('read', '==', false).limit(100).get();
+    const batch = db.batch();
+    snap.docs.forEach((docSnap) => batch.update(docSnap.ref, { read: true }));
+    await batch.commit();
+    return res.json({ updated: snap.size });
+  } catch (err) {
+    console.error('Mark notifications error:', err);
+    return res.status(500).json({ error: 'Failed to mark notifications read.' });
+  }
+});
+
+// 14. Content Reporting
+app.post('/api/reports', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const { targetType, targetId, targetAuthorId = '', reason, details = '' } = req.body || {};
+    if (!['submission', 'battle', 'comment'].includes(targetType) || !targetId) {
+      return res.status(400).json({ error: 'Invalid content target.' });
+    }
+    const cleanReason = String(reason || '').trim();
+    if (cleanReason.length < 3 || cleanReason.length > 80) {
+      return res.status(400).json({ error: 'Select a valid report reason.' });
+    }
+    const profile = (await db.collection('publicProfiles').doc(uid).get()).data() || {};
+    const ref = db.collection('reports').doc();
+    const report = {
+      id: ref.id,
+      targetType,
+      targetId: String(targetId).slice(0, 128),
+      targetAuthorId: String(targetAuthorId).slice(0, 128),
+      reporterId: uid,
+      reporterName: profile.displayName || 'Member',
+      reason: cleanReason,
+      details: String(details).trim().slice(0, 300),
+      status: 'open',
+      createdAt: new Date().toISOString(),
+    };
+    await ref.set(report);
+    return res.status(201).json({ report });
+  } catch (err) {
+    console.error('Report error:', err);
+    return res.status(500).json({ error: 'Failed to submit moderation report.' });
+  }
+});
+
+// 15. Optional Ad Click Tracking (Real clicks only)
+app.post('/api/ads/:id/click', async (req, res) => {
+  try {
+    const ref = db.collection('ads').doc(req.params.id);
+    const snap = await ref.get();
+    if (!snap.exists || !snap.data()?.active) return res.status(404).json({ error: 'Ad not active.' });
+    await ref.update({ clicks: FieldValue.increment(1) });
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('Ad click error:', err);
+    return res.status(500).json({ error: 'Failed to track click.' });
+  }
+});
+
+// ================== ADMIN / OWNER DASHBOARD APIs ==================
+
+app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
+  try {
+    const [usersSnap, challengesSnap, submissionsSnap, votesSnap, battlesSnap, teamsSnap, reportsSnap, adsSnap] =
+      await Promise.all([
+        db.collection('users').get(),
+        db.collection('challenges').get(),
+        db.collection('submissions').get(),
+        db.collection('votes').get(),
+        db.collection('battles').get(),
+        db.collection('teams').get(),
+        db.collection('reports').get(),
+        db.collection('ads').get(),
+      ]);
+
+    const profilesSnap = await db.collection('publicProfiles').get();
+    const profileMap = new Map(profilesSnap.docs.map((d) => [d.id, d.data()]));
+
+    const users = usersSnap.docs.map((d) => {
+      const u = d.data();
+      const p = profileMap.get(d.id) || {};
+      return {
+        uid: u.uid,
+        email: u.email,
+        role: u.role,
+        suspended: Boolean(u.suspended),
+        displayName: p.displayName || u.email,
+        handle: p.handle || '',
+        xp: p.xp || 0,
+        level: p.level || 1,
+        entriesCount: p.entriesCount || 0,
+        createdAt: u.createdAt,
+      };
+    });
+
+    const reports = reportsSnap.docs
+      .map((d) => d.data())
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+    const pendingSponsored = challengesSnap.docs
+      .map((d) => d.data())
+      .filter((c) => c.status === 'pending_approval');
+
+    const ads = adsSnap.docs.map((d) => d.data());
+
+    return res.json({
+      stats: {
+        totalUsers: usersSnap.size,
+        activeChallenges: challengesSnap.docs.filter((d) => d.data().status === 'active').length,
+        pendingSponsored: pendingSponsored.length,
+        totalSubmissions: submissionsSnap.size,
+        totalVotes: votesSnap.size,
+        totalBattles: battlesSnap.size,
+        totalTeams: teamsSnap.size,
+        openReports: reports.filter((r) => r.status === 'open').length,
+        totalAdClicks: ads.reduce((sum, a) => sum + (Number(a.clicks) || 0), 0),
+        revenueUsd: 0,
+        paymentsConfigured: false,
+      },
+      users,
+      reports,
+      pendingSponsored,
+      ads,
+    });
+  } catch (err) {
+    console.error('Admin overview error:', err);
+    return res.status(500).json({ error: 'Failed to load admin statistics.' });
+  }
+});
+
+// Owner one-click official launch challenge pack (authored by owner account — zero fake users)
+app.post('/api/admin/launch-pack', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const profile = (await db.collection('publicProfiles').doc(uid).get()).data() || {};
+    const existing = await db.collection('challenges').where('creatorId', '==', uid).limit(20).get();
+    const existingTitles = new Set(existing.docs.map((d) => d.data().title));
+
+    const pack = [
+      { title: 'Studio Setup Flex', category: 'Music', type: 'daily', xpReward: 120, days: 2, description: 'Snap your cleanest studio desk, mic rig, synth corner, or late-night beat-making setup.' },
+      { title: '16-Bar Cypher Cover Art', category: 'Freestyle Rap', type: 'weekly', xpReward: 200, days: 7, description: 'Drop your hardest mixtape cover photo or mic-booth moment with your punchline in the caption.' },
+      { title: 'Caption This Chaos', category: 'Comedy', type: 'daily', xpReward: 120, days: 2, description: 'Upload the funniest candid snapshot from your day and write a punchline caption that wins the room.' },
+      { title: 'Midnight Streetwear Fit Check', category: 'Fashion', type: 'weekly', xpReward: 200, days: 7, description: 'Show off your sharpest monochrome, neon-accent, or layered streetwear silhouette.' },
+      { title: 'Freeze-Frame Choreography', category: 'Dancing', type: 'daily', xpReward: 120, days: 3, description: 'Capture an iconic mid-motion dance freeze or rehearsal mirror pose with peak energy.' },
+      { title: 'Clutch Loadout & Battlestation', category: 'Gaming', type: 'weekly', xpReward: 200, days: 7, description: 'Post your RGB desk setup, controller flex, or victory screen photo to claim Gaming XP.' },
+      { title: 'Neon Night Photography', category: 'Photography', type: 'weekly', xpReward: 200, days: 7, description: 'Shoot dramatic reflections, city lights, or moody low-light portraits with bold contrast.' },
+      { title: 'Sketchbook to Masterpiece', category: 'Art', type: 'weekly', xpReward: 200, days: 7, description: 'Share an original illustration, digital artwork, graffiti piece, or custom sneaker paint.' },
+      { title: 'One-Object Visual Twist', category: 'Creativity', type: 'daily', xpReward: 120, days: 2, description: 'Turn an everyday object on your desk into a surreal, unexpected photo composition.' },
+    ];
+
+    const now = new Date();
+    let createdCount = 0;
+    const batch = db.batch();
+    for (const item of pack) {
+      if (existingTitles.has(item.title)) continue;
+      const ref = db.collection('challenges').doc();
+      batch.set(ref, {
+        id: ref.id,
+        title: item.title,
+        description: item.description,
+        category: item.category,
+        type: item.type,
+        status: 'active',
+        xpReward: item.xpReward,
+        sponsorName: '',
+        creatorId: uid,
+        creatorName: profile.displayName || 'CloutQuest Owner',
+        creatorHandle: profile.handle || 'owner',
+        entriesCount: 0,
+        expiresAt: new Date(now.getTime() + item.days * 24 * 60 * 60 * 1000).toISOString(),
+        createdAt: now.toISOString(),
+      });
+      createdCount += 1;
+    }
+    if (createdCount > 0) await batch.commit();
+    return res.json({ createdCount });
+  } catch (err) {
+    console.error('Launch pack error:', err);
+    return res.status(500).json({ error: 'Could not publish official launch challenges.' });
+  }
+});
+
+app.patch('/api/admin/challenges/:id', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const { status } = req.body || {};
+    if (!['active', 'closed', 'pending_approval'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid challenge status.' });
+    }
+    const ref = db.collection('challenges').doc(req.params.id);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Challenge not found.' });
+    await ref.update({ status });
+    const c = snap.data();
+    if (status === 'active' && c.type === 'sponsored' && c.creatorId) {
+      await createNotification(c.creatorId, 'admin', `Your sponsored challenge "${c.title}" was approved!`, 'CloutQuest Admin');
+    }
+    return res.json({ ok: true, status });
+  } catch (err) {
+    console.error('Admin challenge update error:', err);
+    return res.status(500).json({ error: 'Could not update challenge.' });
+  }
+});
+
+app.patch('/api/admin/reports/:id', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const { action } = req.body || {};
+    if (!['dismiss', 'remove_content'].includes(action)) {
+      return res.status(400).json({ error: 'Action must be dismiss or remove_content.' });
+    }
+    const reportRef = db.collection('reports').doc(req.params.id);
+    const snap = await reportRef.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Report not found.' });
+    const report = snap.data();
+
+    if (action === 'remove_content') {
+      if (report.targetType === 'submission') {
+        await db.collection('submissions').doc(report.targetId).update({ status: 'hidden' }).catch(() => {});
+      } else if (report.targetType === 'comment') {
+        await db.collection('comments').doc(report.targetId).delete().catch(() => {});
+      } else if (report.targetType === 'battle') {
+        await db.collection('battles').doc(report.targetId).update({ status: 'completed' }).catch(() => {});
+      }
+      await reportRef.update({ status: 'resolved_removed' });
+      if (report.targetAuthorId) {
+        await createNotification(
+          report.targetAuthorId,
+          'moderation',
+          `A piece of content was removed by moderation for: ${report.reason}.`,
+          'CloutQuest Moderation'
+        );
+      }
+    } else {
+      await reportRef.update({ status: 'dismissed' });
+    }
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('Admin report error:', err);
+    return res.status(500).json({ error: 'Could not process moderation report.' });
+  }
+});
+
+app.patch('/api/admin/users/:uid', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const targetUid = req.params.uid;
+    const targetRef = db.collection('users').doc(targetUid);
+    const snap = await targetRef.get();
+    if (!snap.exists) return res.status(404).json({ error: 'User not found.' });
+    const target = snap.data();
+    if (target.role === 'owner' || target.email === OWNER_EMAIL) {
+      return res.status(403).json({ error: 'The owner account cannot be modified or suspended.' });
+    }
+
+    const updates = { updatedAt: new Date().toISOString() };
+    const profileUpdates = { updatedAt: updates.updatedAt };
+    if (typeof req.body?.suspended === 'boolean') {
+      updates.suspended = req.body.suspended;
+    }
+    if (req.body?.role === 'admin' || req.body?.role === 'user') {
+      updates.role = req.body.role;
+      profileUpdates.isAdmin = req.body.role === 'admin';
+    }
+    await targetRef.update(updates);
+    if (Object.keys(profileUpdates).length > 1) {
+      await db.collection('publicProfiles').doc(targetUid).update(profileUpdates);
+    }
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('Admin user update error:', err);
+    return res.status(500).json({ error: 'Could not update user.' });
+  }
+});
+
+app.post('/api/admin/ads', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const { title, body, ctaText, targetUrl, sponsorName, placement = 'feed' } = req.body || {};
+    const cleanTitle = String(title || '').trim();
+    const cleanBody = String(body || '').trim();
+    const cleanCta = String(ctaText || 'Learn More').trim().slice(0, 30);
+    const cleanSponsor = String(sponsorName || '').trim().slice(0, 60);
+    const cleanUrl = String(targetUrl || '').trim();
+
+    if (cleanTitle.length < 3 || cleanBody.length < 6 || !/^https?:\/\//i.test(cleanUrl)) {
+      return res.status(400).json({ error: 'Provide a valid ad title, description, and https:// URL.' });
+    }
+    const ref = db.collection('ads').doc();
+    const ad = {
+      id: ref.id,
+      title: cleanTitle.slice(0, 80),
+      body: cleanBody.slice(0, 180),
+      ctaText: cleanCta,
+      targetUrl: cleanUrl.slice(0, 300),
+      sponsorName: cleanSponsor || 'CloutQuest Partner',
+      placement: ['feed', 'challenges', 'sidebar'].includes(placement) ? placement : 'feed',
+      active: true,
+      clicks: 0,
+      createdAt: new Date().toISOString(),
+    };
+    await ref.set(ad);
+    return res.status(201).json({ ad });
+  } catch (err) {
+    console.error('Create ad error:', err);
+    return res.status(500).json({ error: 'Failed to create ad placement.' });
+  }
+});
+
+app.patch('/api/admin/ads/:id', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const active = Boolean(req.body?.active);
+    await db.collection('ads').doc(req.params.id).update({ active });
+    return res.json({ ok: true, active });
+  } catch (err) {
+    console.error('Toggle ad error:', err);
+    return res.status(500).json({ error: 'Could not update ad.' });
+  }
+});
+
+app.delete('/api/admin/ads/:id', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    await db.collection('ads').doc(req.params.id).delete();
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('Delete ad error:', err);
+    return res.status(500).json({ error: 'Could not delete ad.' });
+  }
+});
+
+// Serve Vite production bundle
+const distDir = path.join(__dirname, 'dist');
+if (fs.existsSync(distDir)) {
+  app.use(express.static(distDir, { maxAge: '1h' }));
+  app.get('*', (req, res) => {
+    if (req.path.startsWith('/api/')) {
+      return res.status(404).json({ error: 'API route not found.' });
+    }
+    return res.sendFile(path.join(distDir, 'index.html'));
+  });
+}
+
+const PORT = Number(process.env.PORT) || 8080;
+const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
+app.listen(PORT, HOST, () => {
+  console.log(`CloutQuest server listening on http://localhost:${PORT}`);
+});

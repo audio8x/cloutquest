@@ -1,0 +1,151 @@
+rules_version = '2';
+
+// Assumed Data Model (all mutations performed server-side via verified Firebase Admin SDK in server.js):
+// - /users/{uid}: Private user account (uid, email, role, suspended, lastCheckInDate, inviteCode, redeemedInviteCode, referredBy, referralCount, createdAt, updatedAt)
+// - /publicProfiles/{uid}: PII-free public creator profile (uid, displayName, handle, bio, favoriteCategory, avatarUrl, bannerTheme, xp, weeklyXp, level, rankTitle, streakCount, longestStreak, badges, social counters, isAdmin, updatedAt)
+// - /challenges/{challengeId}: Creative challenge (id, title, description, category, type, status, xpReward, sponsorName, creatorId, creatorName, creatorHandle, entriesCount, expiresAt, createdAt)
+// - /submissions/{submissionId}: Photo entry (id, challengeId, challengeTitle, category, authorId, authorName, authorHandle, authorAvatar, caption, mediaType, mediaDataUrl, originalBytes, compressedBytes, teamId, likeCount, voteCount, commentCount, shareCount, status, createdAt)
+// - /comments/{commentId}: Submission comment (id, submissionId, authorId, authorName, authorHandle, body, createdAt)
+// - /votes/{voteId}: Anti-bot vote record (id, targetType, targetId, choice, voterId, createdAt)
+// - /likes/{likeId}: Submission like record (id, submissionId, userId, createdAt)
+// - /follows/{followId}: Creator follow record (id, followerId, followingId, createdAt)
+// - /battles/{battleId}: 1v1 creator battle (id, title, category, status, challenger*, opponent*, votes, winnerId, xpPrize, endsAt, createdAt)
+// - /teams/{teamId}: Multiplayer squad (id, name, tag, category, motto, captainId, captainName, memberIds, memberNames, maxMembers, teamXp, submissionsCount, createdAt)
+// - /notifications/{notificationId}: Per-user notification (id, userId, type, message, actorName, read, createdAt)
+// - /reports/{reportId}: Moderation report (id, targetType, targetId, targetAuthorId, reporterId, reporterName, reason, details, status, createdAt)
+// - /ads/{adId}: Optional sponsor ad placement (id, title, body, ctaText, targetUrl, sponsorName, placement, active, clicks, createdAt)
+// - /invites/{code}: Friend invite referral record (code, inviterId, inviterName, usesCount, createdAt)
+//
+// Access Matrix:
+// - ALL collections deny client create/update/delete (`allow write: if false`) because server.js validates ID tokens, anti-bot checks, XP, streaks, counters, and moderation via firebase-admin.
+// - /users/{uid}: get by owner or admin; list by admin only.
+// - /publicProfiles/{uid}, /comments/{commentId}, /battles/{battleId}, /teams/{teamId}: public discovery read (strictly PII-free).
+// - /challenges/{challengeId}: get/list if status == 'active', creator, or admin.
+// - /submissions/{submissionId}: get/list if status == 'active', author, or admin.
+// - /ads/{adId}: get/list if active == true or admin.
+// - /votes/{voteId}: get/list only by voterId or admin.
+// - /likes/{likeId}: get/list only by userId or admin.
+// - /follows/{followId}: get/list only by followerId, followingId, or admin.
+// - /notifications/{notificationId}: get/list only by userId or admin.
+// - /reports/{reportId}: get/list only by reporterId or admin.
+// - /invites/{code}: get/list only by inviterId or admin.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated()
+        && request.auth.token.email == 'youngaudio2016@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    // Private account records (contains email, role, moderation status)
+    match /users/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Public PII-free creator profiles for leaderboards and discovery
+    match /publicProfiles/{uid} {
+      allow get, list: if true;
+      allow create, update, delete: if false;
+    }
+
+    // Creative challenges (public only when active; pending/closed restricted to creator or admin)
+    match /challenges/{challengeId} {
+      allow get, list: if resource.data.status == 'active'
+        || (isAuthenticated() && resource.data.creatorId == request.auth.uid)
+        || isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Photo challenge submissions (public only when active; hidden restricted to author or admin)
+    match /submissions/{submissionId} {
+      allow get, list: if resource.data.status == 'active'
+        || (isAuthenticated() && resource.data.authorId == request.auth.uid)
+        || isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Public comments on active submissions
+    match /comments/{commentId} {
+      allow get, list: if true;
+      allow create, update, delete: if false;
+    }
+
+    // Anti-bot protected community votes (private to voter or admin)
+    match /votes/{voteId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.voterId == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // User likes (private to user or admin)
+    match /likes/{likeId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // Follow relationships (scoped to follower, followed creator, or admin)
+    match /follows/{followId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.followerId == request.auth.uid
+          || resource.data.followingId == request.auth.uid
+          || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // Public 1v1 creator battles
+    match /battles/{battleId} {
+      allow get, list: if true;
+      allow create, update, delete: if false;
+    }
+
+    // Public multiplayer squads
+    match /teams/{teamId} {
+      allow get, list: if true;
+      allow create, update, delete: if false;
+    }
+
+    // Private per-user notifications
+    match /notifications/{notificationId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // Content moderation reports (scoped to reporter or admin)
+    match /reports/{reportId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.reporterId == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // Optional admin-managed sponsor ads (public only when active)
+    match /ads/{adId} {
+      allow get, list: if resource.data.active == true || isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Friend referral invite codes (scoped to inviter or admin)
+    match /invites/{code} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.inviterId == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // Default deny any unspecified paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

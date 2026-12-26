@@ -1,0 +1,11 @@
+{
+  "apiKey": "AIzaSyBjXfGzOUlajwcwgv3t2xFznwZAW4DP3YM",
+  "appId": "1:337183678409:web:af314cb81beab485de5218",
+  "authDomain": "striped-broker-r4flp.firebaseapp.com",
+  "messagingSenderId": "337183678409",
+  "projectId": "striped-broker-r4flp",
+  "projectNumber": "337183678409",
+  "storageBucket": "striped-broker-r4flp.firebasestorage.app",
+  "version": "2",
+  "firestoreDatabaseId": "cloutquest-db"
+}

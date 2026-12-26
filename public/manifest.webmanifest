@@ -1,0 +1,26 @@
+{
+  "name": "CloutQuest — Social Challenge Arena",
+  "short_name": "CloutQuest",
+  "description": "Complete creative challenges, enter 1v1 creator battles, team up in squads, earn XP and badges, and climb global leaderboards.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#07070d",
+  "theme_color": "#07070d",
+  "categories": ["games", "social", "entertainment"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

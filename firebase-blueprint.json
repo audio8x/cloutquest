@@ -1,0 +1,329 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "User Account (Private)",
+      "description": "Private user account metadata, role, moderation status, streak dates, and referral state.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 254 },
+        "role": { "type": "string", "enum": ["user", "admin", "owner"] },
+        "suspended": { "type": "boolean" },
+        "lastCheckInDate": { "type": "string", "maxLength": 20 },
+        "inviteCode": { "type": "string", "maxLength": 24 },
+        "redeemedInviteCode": { "type": "string", "maxLength": 24 },
+        "referredBy": { "type": "string", "maxLength": 128 },
+        "referralCount": { "type": "number" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["uid", "email", "role", "suspended", "inviteCode", "createdAt"]
+    },
+    "PublicProfile": {
+      "title": "Public Creator Profile",
+      "description": "Publicly visible creator identity, XP, level, streaks, badges, and social counters (no PII).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 60 },
+        "handle": { "type": "string", "maxLength": 32, "pattern": "^[a-z0-9_]+$" },
+        "bio": { "type": "string", "maxLength": 240 },
+        "favoriteCategory": { "type": "string", "maxLength": 32 },
+        "avatarUrl": { "type": "string", "maxLength": 350000 },
+        "bannerTheme": { "type": "string", "maxLength": 32 },
+        "xp": { "type": "number" },
+        "weeklyXp": { "type": "number" },
+        "level": { "type": "number" },
+        "rankTitle": { "type": "string", "maxLength": 40 },
+        "streakCount": { "type": "number" },
+        "longestStreak": { "type": "number" },
+        "badges": { "type": "array" },
+        "followersCount": { "type": "number" },
+        "followingCount": { "type": "number" },
+        "entriesCount": { "type": "number" },
+        "votesCastCount": { "type": "number" },
+        "votesReceivedCount": { "type": "number" },
+        "likesReceivedCount": { "type": "number" },
+        "battleWins": { "type": "number" },
+        "battleLosses": { "type": "number" },
+        "isAdmin": { "type": "boolean" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["uid", "displayName", "handle", "xp", "weeklyXp", "level", "streakCount"]
+    },
+    "Challenge": {
+      "title": "Creative Challenge",
+      "description": "Daily, weekly, user-created, or sponsored creative challenges across 9 categories.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 600 },
+        "category": { "type": "string", "maxLength": 32 },
+        "type": { "type": "string", "enum": ["daily", "weekly", "community", "sponsored"] },
+        "status": { "type": "string", "enum": ["active", "pending_approval", "closed"] },
+        "xpReward": { "type": "number" },
+        "sponsorName": { "type": "string", "maxLength": 80 },
+        "creatorId": { "type": "string", "maxLength": 128 },
+        "creatorName": { "type": "string", "maxLength": 60 },
+        "creatorHandle": { "type": "string", "maxLength": 32 },
+        "entriesCount": { "type": "number" },
+        "expiresAt": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "title", "description", "category", "type", "status", "xpReward", "creatorId", "createdAt"]
+    },
+    "Submission": {
+      "title": "Challenge Submission",
+      "description": "Compressed photo entry submitted to a challenge and displayed in the vertical discovery feed.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "challengeId": { "type": "string", "maxLength": 128 },
+        "challengeTitle": { "type": "string", "maxLength": 100 },
+        "category": { "type": "string", "maxLength": 32 },
+        "authorId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 60 },
+        "authorHandle": { "type": "string", "maxLength": 32 },
+        "authorAvatar": { "type": "string", "maxLength": 350000 },
+        "caption": { "type": "string", "maxLength": 280 },
+        "mediaType": { "type": "string", "enum": ["photo"] },
+        "mediaDataUrl": { "type": "string", "maxLength": 360000 },
+        "originalBytes": { "type": "number" },
+        "compressedBytes": { "type": "number" },
+        "teamId": { "type": "string", "maxLength": 128 },
+        "likeCount": { "type": "number" },
+        "voteCount": { "type": "number" },
+        "commentCount": { "type": "number" },
+        "shareCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "hidden"] },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "challengeId", "category", "authorId", "caption", "mediaType", "mediaDataUrl", "status", "createdAt"]
+    },
+    "Comment": {
+      "title": "Submission Comment",
+      "description": "User comment on a challenge submission.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "submissionId": { "type": "string", "maxLength": 128 },
+        "authorId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 60 },
+        "authorHandle": { "type": "string", "maxLength": 32 },
+        "body": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "submissionId", "authorId", "body", "createdAt"]
+    },
+    "Vote": {
+      "title": "Community Vote",
+      "description": "Anti-bot protected vote on a submission or 1v1 battle.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 256 },
+        "targetType": { "type": "string", "enum": ["submission", "battle"] },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "choice": { "type": "string", "maxLength": 32 },
+        "voterId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "targetType", "targetId", "voterId", "createdAt"]
+    },
+    "Like": {
+      "title": "Submission Like",
+      "description": "Like record linking a user to a submission.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 256 },
+        "submissionId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "submissionId", "userId", "createdAt"]
+    },
+    "Follow": {
+      "title": "Creator Follow",
+      "description": "Social follow relationship between two creators.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 256 },
+        "followerId": { "type": "string", "maxLength": 128 },
+        "followingId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "followerId", "followingId", "createdAt"]
+    },
+    "Battle": {
+      "title": "One-on-One Creator Battle",
+      "description": "Head-to-head creative battle with community voting.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 100 },
+        "category": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["open", "active", "completed"] },
+        "challengerId": { "type": "string", "maxLength": 128 },
+        "challengerName": { "type": "string", "maxLength": 60 },
+        "challengerHandle": { "type": "string", "maxLength": 32 },
+        "challengerCaption": { "type": "string", "maxLength": 220 },
+        "challengerMedia": { "type": "string", "maxLength": 360000 },
+        "challengerVotes": { "type": "number" },
+        "opponentId": { "type": "string", "maxLength": 128 },
+        "opponentName": { "type": "string", "maxLength": 60 },
+        "opponentHandle": { "type": "string", "maxLength": 32 },
+        "opponentCaption": { "type": "string", "maxLength": 220 },
+        "opponentMedia": { "type": "string", "maxLength": 360000 },
+        "opponentVotes": { "type": "number" },
+        "winnerId": { "type": "string", "maxLength": 128 },
+        "xpPrize": { "type": "number" },
+        "endsAt": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "title", "category", "status", "challengerId", "challengerMedia", "xpPrize", "createdAt"]
+    },
+    "Team": {
+      "title": "Multiplayer Squad Team",
+      "description": "Collaborative team competing in multiplayer challenges.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 50 },
+        "tag": { "type": "string", "maxLength": 6, "pattern": "^[A-Z0-9]+$" },
+        "category": { "type": "string", "maxLength": 32 },
+        "motto": { "type": "string", "maxLength": 140 },
+        "captainId": { "type": "string", "maxLength": 128 },
+        "captainName": { "type": "string", "maxLength": 60 },
+        "memberIds": { "type": "array" },
+        "memberNames": { "type": "array" },
+        "maxMembers": { "type": "number" },
+        "teamXp": { "type": "number" },
+        "submissionsCount": { "type": "number" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "name", "tag", "category", "captainId", "memberIds", "teamXp", "createdAt"]
+    },
+    "Notification": {
+      "title": "User Notification",
+      "description": "Real-time notification for likes, votes, comments, follows, battles, and milestones.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "maxLength": 32 },
+        "message": { "type": "string", "maxLength": 240 },
+        "actorName": { "type": "string", "maxLength": 60 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "userId", "type", "message", "read", "createdAt"]
+    },
+    "Report": {
+      "title": "Content Moderation Report",
+      "description": "Flagged content submitted by users for owner/admin moderation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "targetType": { "type": "string", "enum": ["submission", "battle", "comment"] },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "targetAuthorId": { "type": "string", "maxLength": 128 },
+        "reporterId": { "type": "string", "maxLength": 128 },
+        "reporterName": { "type": "string", "maxLength": 60 },
+        "reason": { "type": "string", "maxLength": 80 },
+        "details": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["open", "resolved_removed", "dismissed"] },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "targetType", "targetId", "reporterId", "reason", "status", "createdAt"]
+    },
+    "AdPlacement": {
+      "title": "Optional Ad Placement",
+      "description": "Admin-managed optional advertisement or sponsor slot.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 80 },
+        "body": { "type": "string", "maxLength": 180 },
+        "ctaText": { "type": "string", "maxLength": 30 },
+        "targetUrl": { "type": "string", "maxLength": 300 },
+        "sponsorName": { "type": "string", "maxLength": 60 },
+        "placement": { "type": "string", "enum": ["feed", "challenges", "sidebar"] },
+        "active": { "type": "boolean" },
+        "clicks": { "type": "number" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "title", "body", "ctaText", "targetUrl", "sponsorName", "placement", "active", "createdAt"]
+    },
+    "Invite": {
+      "title": "Friend Invitation",
+      "description": "Referral invite code owned by a user.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "maxLength": 24 },
+        "inviterId": { "type": "string", "maxLength": 128 },
+        "inviterName": { "type": "string", "maxLength": 60 },
+        "usesCount": { "type": "number" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["code", "inviterId", "usesCount", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": "UserAccount",
+      "description": "Private user account records readable only by owner or admin; server-managed."
+    },
+    "/publicProfiles/{uid}": {
+      "schema": "PublicProfile",
+      "description": "Public creator profiles without PII for leaderboards, feeds, and social pages."
+    },
+    "/challenges/{challengeId}": {
+      "schema": "Challenge",
+      "description": "Daily, weekly, user-created, and sponsored challenges."
+    },
+    "/submissions/{submissionId}": {
+      "schema": "Submission",
+      "description": "Compressed photo challenge entries for discovery feed and analytics."
+    },
+    "/comments/{commentId}": {
+      "schema": "Comment",
+      "description": "Comments on challenge submissions."
+    },
+    "/votes/{voteId}": {
+      "schema": "Vote",
+      "description": "Anti-bot protected community votes."
+    },
+    "/likes/{likeId}": {
+      "schema": "Like",
+      "description": "Likes on challenge submissions."
+    },
+    "/follows/{followId}": {
+      "schema": "Follow",
+      "description": "Follow relationships between creators."
+    },
+    "/battles/{battleId}": {
+      "schema": "Battle",
+      "description": "One-on-one creator battles with community voting."
+    },
+    "/teams/{teamId}": {
+      "schema": "Team",
+      "description": "Multiplayer squad teams competing for collective XP."
+    },
+    "/notifications/{notificationId}": {
+      "schema": "Notification",
+      "description": "Per-user real-time notifications."
+    },
+    "/reports/{reportId}": {
+      "schema": "Report",
+      "description": "Content moderation reports."
+    },
+    "/ads/{adId}": {
+      "schema": "AdPlacement",
+      "description": "Optional admin-managed sponsor/house ad placements."
+    },
+    "/invites/{code}": {
+      "schema": "Invite",
+      "description": "Friend referral invite codes."
+    }
+  }
+}
