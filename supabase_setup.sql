@@ -1,6 +1,8 @@
 -- ============================================================================
 -- CloutQuest — Supabase Storage + PostgreSQL Setup Script (Idempotent)
 -- Uses Firebase Auth Third-Party JWT verification (auth.jwt() ->> 'sub')
+-- Supports default Firebase JWTs (which omit a custom "role" claim and run as
+-- Postgres role `anon` after Supabase cryptographically verifies the RS256 JWT)
 -- Safe to run in Supabase Dashboard -> SQL Editor -> New Query -> Run
 -- ============================================================================
 
@@ -19,57 +21,26 @@ ON CONFLICT (id) DO UPDATE SET
   file_size_limit = EXCLUDED.file_size_limit,
   allowed_mime_types = EXCLUDED.allowed_mime_types;
 
--- 2. Storage RLS Policies (scoped strictly to each signed-in user's Firebase UID folder)
-DROP POLICY IF EXISTS "cloutquest_videos_public_read" ON storage.objects;
-CREATE POLICY "cloutquest_videos_public_read"
-  ON storage.objects FOR SELECT
-  USING (bucket_id = 'cloutquest-videos');
+-- 2. Cryptographic Firebase JWT helpers (verified by Supabase JWKS before SQL runs)
+CREATE OR REPLACE FUNCTION public.cq_is_firebase_user()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT coalesce(auth.jwt() ->> 'iss', '') = 'https://securetoken.google.com/striped-broker-r4flp'
+     AND coalesce(auth.jwt() ->> 'aud', '') = 'striped-broker-r4flp'
+     AND coalesce(auth.jwt() ->> 'sub', '') <> '';
+$$;
 
-DROP POLICY IF EXISTS "cloutquest_videos_auth_insert" ON storage.objects;
-CREATE POLICY "cloutquest_videos_auth_insert"
-  ON storage.objects FOR INSERT
-  TO authenticated
-  WITH CHECK (
-    bucket_id = 'cloutquest-videos'
-    AND coalesce(auth.jwt() ->> 'sub', '') <> ''
-    AND (storage.foldername(name))[1] = (auth.jwt() ->> 'sub')
-  );
-
-DROP POLICY IF EXISTS "cloutquest_videos_auth_update" ON storage.objects;
-CREATE POLICY "cloutquest_videos_auth_update"
-  ON storage.objects FOR UPDATE
-  TO authenticated
-  USING (
-    bucket_id = 'cloutquest-videos'
-    AND (storage.foldername(name))[1] = (auth.jwt() ->> 'sub')
-  )
-  WITH CHECK (
-    bucket_id = 'cloutquest-videos'
-    AND (storage.foldername(name))[1] = (auth.jwt() ->> 'sub')
-  );
-
-DROP POLICY IF EXISTS "cloutquest_videos_auth_delete" ON storage.objects;
-CREATE POLICY "cloutquest_videos_auth_delete"
-  ON storage.objects FOR DELETE
-  TO authenticated
-  USING (
-    bucket_id = 'cloutquest-videos'
-    AND (
-      (storage.foldername(name))[1] = (auth.jwt() ->> 'sub')
-      OR (
-        lower(coalesce(auth.jwt() ->> 'email', '')) = 'youngaudio2016@gmail.com'
-        AND coalesce((auth.jwt() ->> 'email_verified')::boolean, false) = true
-      )
-    )
-  );
-
--- 3. Helper functions for Firebase UID & verified owner admin
 CREATE OR REPLACE FUNCTION public.cq_uid()
 RETURNS text
 LANGUAGE sql
 STABLE
 AS $$
-  SELECT coalesce(auth.jwt() ->> 'sub', '');
+  SELECT CASE
+    WHEN public.cq_is_firebase_user() THEN coalesce(auth.jwt() ->> 'sub', '')
+    ELSE ''
+  END;
 $$;
 
 CREATE OR REPLACE FUNCTION public.cq_is_owner()
@@ -77,9 +48,55 @@ RETURNS boolean
 LANGUAGE sql
 STABLE
 AS $$
-  SELECT lower(coalesce(auth.jwt() ->> 'email', '')) = 'youngaudio2016@gmail.com'
+  SELECT public.cq_is_firebase_user()
+     AND lower(coalesce(auth.jwt() ->> 'email', '')) = 'youngaudio2016@gmail.com'
      AND coalesce((auth.jwt() ->> 'email_verified')::boolean, false) = true;
 $$;
+
+-- 3. Storage RLS Policies (scoped strictly to each verified Firebase user's UID folder)
+DROP POLICY IF EXISTS "cloutquest_videos_public_read" ON storage.objects;
+CREATE POLICY "cloutquest_videos_public_read"
+  ON storage.objects FOR SELECT
+  TO anon, authenticated
+  USING (bucket_id = 'cloutquest-videos');
+
+DROP POLICY IF EXISTS "cloutquest_videos_auth_insert" ON storage.objects;
+CREATE POLICY "cloutquest_videos_auth_insert"
+  ON storage.objects FOR INSERT
+  TO anon, authenticated
+  WITH CHECK (
+    bucket_id = 'cloutquest-videos'
+    AND public.cq_is_firebase_user()
+    AND (storage.foldername(name))[1] = public.cq_uid()
+  );
+
+DROP POLICY IF EXISTS "cloutquest_videos_auth_update" ON storage.objects;
+CREATE POLICY "cloutquest_videos_auth_update"
+  ON storage.objects FOR UPDATE
+  TO anon, authenticated
+  USING (
+    bucket_id = 'cloutquest-videos'
+    AND public.cq_is_firebase_user()
+    AND (storage.foldername(name))[1] = public.cq_uid()
+  )
+  WITH CHECK (
+    bucket_id = 'cloutquest-videos'
+    AND public.cq_is_firebase_user()
+    AND (storage.foldername(name))[1] = public.cq_uid()
+  );
+
+DROP POLICY IF EXISTS "cloutquest_videos_auth_delete" ON storage.objects;
+CREATE POLICY "cloutquest_videos_auth_delete"
+  ON storage.objects FOR DELETE
+  TO anon, authenticated
+  USING (
+    bucket_id = 'cloutquest-videos'
+    AND public.cq_is_firebase_user()
+    AND (
+      (storage.foldername(name))[1] = public.cq_uid()
+      OR public.cq_is_owner()
+    )
+  );
 
 -- 4. Permanent Video Entries table (Explore / Discovery Feed)
 CREATE TABLE IF NOT EXISTS public.video_entries (
@@ -119,14 +136,15 @@ ALTER TABLE public.video_entries ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "video_entries_read" ON public.video_entries;
 CREATE POLICY "video_entries_read"
   ON public.video_entries FOR SELECT
+  TO anon, authenticated
   USING (status = 'active' OR author_id = public.cq_uid() OR public.cq_is_owner());
 
 DROP POLICY IF EXISTS "video_entries_insert" ON public.video_entries;
 CREATE POLICY "video_entries_insert"
   ON public.video_entries FOR INSERT
-  TO authenticated
+  TO anon, authenticated
   WITH CHECK (
-    public.cq_uid() <> ''
+    public.cq_is_firebase_user()
     AND author_id = public.cq_uid()
     AND status = 'active'
     AND like_count = 0
@@ -138,15 +156,18 @@ CREATE POLICY "video_entries_insert"
 DROP POLICY IF EXISTS "video_entries_owner_moderate" ON public.video_entries;
 CREATE POLICY "video_entries_owner_moderate"
   ON public.video_entries FOR UPDATE
-  TO authenticated
+  TO anon, authenticated
   USING (public.cq_is_owner())
   WITH CHECK (public.cq_is_owner());
 
 DROP POLICY IF EXISTS "video_entries_delete" ON public.video_entries;
 CREATE POLICY "video_entries_delete"
   ON public.video_entries FOR DELETE
-  TO authenticated
-  USING (author_id = public.cq_uid() OR public.cq_is_owner());
+  TO anon, authenticated
+  USING (
+    public.cq_is_firebase_user()
+    AND (author_id = public.cq_uid() OR public.cq_is_owner())
+  );
 
 -- 5. Video Likes (1 like per user per video + atomic counter trigger)
 CREATE TABLE IF NOT EXISTS public.video_likes (
@@ -161,20 +182,20 @@ ALTER TABLE public.video_likes ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "video_likes_read_own" ON public.video_likes;
 CREATE POLICY "video_likes_read_own"
   ON public.video_likes FOR SELECT
-  TO authenticated
-  USING (user_id = public.cq_uid() OR public.cq_is_owner());
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND (user_id = public.cq_uid() OR public.cq_is_owner()));
 
 DROP POLICY IF EXISTS "video_likes_insert_own" ON public.video_likes;
 CREATE POLICY "video_likes_insert_own"
   ON public.video_likes FOR INSERT
-  TO authenticated
-  WITH CHECK (public.cq_uid() <> '' AND user_id = public.cq_uid());
+  TO anon, authenticated
+  WITH CHECK (public.cq_is_firebase_user() AND user_id = public.cq_uid());
 
 DROP POLICY IF EXISTS "video_likes_delete_own" ON public.video_likes;
 CREATE POLICY "video_likes_delete_own"
   ON public.video_likes FOR DELETE
-  TO authenticated
-  USING (user_id = public.cq_uid());
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND user_id = public.cq_uid());
 
 CREATE OR REPLACE FUNCTION public.cq_sync_video_likes()
 RETURNS trigger
@@ -211,15 +232,15 @@ ALTER TABLE public.video_votes ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "video_votes_read_own" ON public.video_votes;
 CREATE POLICY "video_votes_read_own"
   ON public.video_votes FOR SELECT
-  TO authenticated
-  USING (voter_id = public.cq_uid() OR public.cq_is_owner());
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND (voter_id = public.cq_uid() OR public.cq_is_owner()));
 
 DROP POLICY IF EXISTS "video_votes_insert_verified" ON public.video_votes;
 CREATE POLICY "video_votes_insert_verified"
   ON public.video_votes FOR INSERT
-  TO authenticated
+  TO anon, authenticated
   WITH CHECK (
-    public.cq_uid() <> ''
+    public.cq_is_firebase_user()
     AND voter_id = public.cq_uid()
     AND EXISTS (
       SELECT 1 FROM public.video_entries e
@@ -243,7 +264,7 @@ CREATE TRIGGER trg_video_votes_sync
   AFTER INSERT ON public.video_votes
   FOR EACH ROW EXECUTE FUNCTION public.cq_sync_video_votes();
 
--- 7. Video Comments (public read, authenticated insert, atomic counter)
+-- 7. Video Comments (public read, verified Firebase user insert, atomic counter)
 CREATE TABLE IF NOT EXISTS public.video_comments (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   entry_id text NOT NULL REFERENCES public.video_entries(id) ON DELETE CASCADE,
@@ -262,19 +283,20 @@ ALTER TABLE public.video_comments ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "video_comments_public_read" ON public.video_comments;
 CREATE POLICY "video_comments_public_read"
   ON public.video_comments FOR SELECT
+  TO anon, authenticated
   USING (true);
 
 DROP POLICY IF EXISTS "video_comments_auth_insert" ON public.video_comments;
 CREATE POLICY "video_comments_auth_insert"
   ON public.video_comments FOR INSERT
-  TO authenticated
-  WITH CHECK (public.cq_uid() <> '' AND author_id = public.cq_uid());
+  TO anon, authenticated
+  WITH CHECK (public.cq_is_firebase_user() AND author_id = public.cq_uid());
 
 DROP POLICY IF EXISTS "video_comments_delete" ON public.video_comments;
 CREATE POLICY "video_comments_delete"
   ON public.video_comments FOR DELETE
-  TO authenticated
-  USING (author_id = public.cq_uid() OR public.cq_is_owner());
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND (author_id = public.cq_uid() OR public.cq_is_owner()));
 
 CREATE OR REPLACE FUNCTION public.cq_sync_video_comments()
 RETURNS trigger
@@ -317,19 +339,19 @@ ALTER TABLE public.video_reports ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "video_reports_read" ON public.video_reports;
 CREATE POLICY "video_reports_read"
   ON public.video_reports FOR SELECT
-  TO authenticated
-  USING (reporter_id = public.cq_uid() OR public.cq_is_owner());
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND (reporter_id = public.cq_uid() OR public.cq_is_owner()));
 
 DROP POLICY IF EXISTS "video_reports_insert" ON public.video_reports;
 CREATE POLICY "video_reports_insert"
   ON public.video_reports FOR INSERT
-  TO authenticated
-  WITH CHECK (public.cq_uid() <> '' AND reporter_id = public.cq_uid() AND status = 'open');
+  TO anon, authenticated
+  WITH CHECK (public.cq_is_firebase_user() AND reporter_id = public.cq_uid() AND status = 'open');
 
 DROP POLICY IF EXISTS "video_reports_owner_update" ON public.video_reports;
 CREATE POLICY "video_reports_owner_update"
   ON public.video_reports FOR UPDATE
-  TO authenticated
+  TO anon, authenticated
   USING (public.cq_is_owner())
   WITH CHECK (public.cq_is_owner());
 
@@ -344,13 +366,14 @@ AS $$
   WHERE id = p_entry_id AND status = 'active';
 $$;
 
+-- 10. Explicit Table & Function Grants (Row Level Security strictly enforces verified Firebase JWTs!)
 GRANT USAGE ON SCHEMA public TO anon, authenticated;
-GRANT SELECT ON public.video_entries, public.video_comments TO anon, authenticated;
-GRANT INSERT, UPDATE, DELETE ON public.video_entries TO authenticated;
-GRANT SELECT, INSERT, DELETE ON public.video_likes TO authenticated;
-GRANT SELECT, INSERT ON public.video_votes TO authenticated;
-GRANT INSERT, DELETE ON public.video_comments TO authenticated;
-GRANT SELECT, INSERT, UPDATE ON public.video_reports TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.video_entries TO anon, authenticated;
+GRANT SELECT, INSERT, DELETE ON public.video_likes TO anon, authenticated;
+GRANT SELECT, INSERT ON public.video_votes TO anon, authenticated;
+GRANT SELECT, INSERT, DELETE ON public.video_comments TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE ON public.video_reports TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.increment_video_share(text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.cq_is_firebase_user() TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.cq_uid() TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.cq_is_owner() TO anon, authenticated;
