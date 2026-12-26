@@ -110,6 +110,8 @@ export interface Submission {
   videoMimeType?: string;
   videoChunkCount?: number;
   videoChunkSize?: number;
+  hasSdVariant?: boolean;
+  videoSdTotalBytes?: number;
   originalBytes?: number;
   compressedBytes?: number;
   teamId?: string;

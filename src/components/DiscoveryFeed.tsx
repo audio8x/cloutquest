@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Heart,
   MessageCircle,
@@ -19,6 +19,7 @@ import {
   Film,
   Camera,
   RotateCcw,
+  Gauge,
 } from 'lucide-react';
 import {
   AdPlacement,
@@ -29,52 +30,98 @@ import {
 } from '../types';
 import { formatBytes } from '../utils/imageCompress';
 import { formatDuration } from '../utils/videoProcess';
+import {
+  buildVideoStreamUrl,
+  cacheWatchedVideo,
+  getCachedWatchedVideoUrl,
+  preloadVideoHead,
+  resolveAdaptiveQuality,
+  setQualityMode,
+  VideoQualityMode,
+} from '../utils/videoFeedCache';
 
 interface VerticalVideoPlayerProps {
-  src: string;
-  poster?: string;
-  durationSec?: number;
+  submission: Submission;
+  isActive: boolean;
+  isNearby: boolean;
   muted: boolean;
+  qualityMode: VideoQualityMode;
+  onCycleQuality: () => void;
   onToggleMute: () => void;
+  onActiveReady: () => void;
 }
 
 const VerticalVideoPlayer: React.FC<VerticalVideoPlayerProps> = ({
-  src,
-  poster,
-  durationSec,
+  submission,
+  isActive,
+  isNearby,
   muted,
+  qualityMode,
+  onCycleQuality,
   onToggleMute,
+  onActiveReady,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const [paused, setPaused] = useState(true);
-  const [progress, setProgress] = useState(0);
-  const [loadError, setLoadError] = useState(false);
+  const progressBarRef = useRef<HTMLDivElement | null>(null);
+  const stallTimerRef = useRef<number | null>(null);
+  const readyFiredRef = useRef(false);
 
+  const [paused, setPaused] = useState(true);
+  const [hasFirstFrame, setHasFirstFrame] = useState(false);
+  const [buffering, setBuffering] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+  const [adaptiveOverrideSd, setAdaptiveOverrideSd] = useState(false);
+
+  const resolvedQuality = useMemo(() => {
+    if (adaptiveOverrideSd && qualityMode === 'auto' && submission.hasSdVariant) return 'sd';
+    return resolveAdaptiveQuality(qualityMode);
+  }, [adaptiveOverrideSd, qualityMode, submission.hasSdVariant]);
+
+  const streamUrl = useMemo(() => {
+    const base = buildVideoStreamUrl(submission.videoUrl || '', resolvedQuality, submission.hasSdVariant);
+    return getCachedWatchedVideoUrl(base) || base;
+  }, [submission.videoUrl, resolvedQuality, submission.hasSdVariant]);
+
+  // Keep muted state synced without recreating element
+  useEffect(() => {
+    const el = videoRef.current;
+    if (el) el.muted = muted;
+  }, [muted]);
+
+  // Play currently visible video immediately; pause any non-active video cleanly
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
-    el.muted = muted;
-  }, [muted]);
-
-  useEffect(() => {
-    const el = videoRef.current;
-    if (!el || typeof IntersectionObserver === 'undefined') return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
-            el.play().then(() => setPaused(false)).catch(() => setPaused(true));
-          } else {
-            el.pause();
-            setPaused(true);
+    if (isActive) {
+      el.muted = muted;
+      el.play()
+        .then(() => {
+          setPaused(false);
+          if (!readyFiredRef.current) {
+            readyFiredRef.current = true;
+            onActiveReady();
           }
-        }
-      },
-      { threshold: [0.25, 0.65] }
-    );
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [src]);
+        })
+        .catch(() => {
+          setPaused(true);
+        });
+    } else {
+      el.pause();
+      setPaused(true);
+      setBuffering(false);
+      if (stallTimerRef.current) {
+        window.clearTimeout(stallTimerRef.current);
+        stallTimerRef.current = null;
+      }
+    }
+  }, [isActive, streamUrl]);
+
+  // Clean up timers on unmount
+  useEffect(() => {
+    return () => {
+      if (stallTimerRef.current) window.clearTimeout(stallTimerRef.current);
+    };
+  }, []);
 
   const togglePlay = () => {
     const el = videoRef.current;
@@ -87,30 +134,154 @@ const VerticalVideoPlayer: React.FC<VerticalVideoPlayerProps> = ({
     }
   };
 
+  const handleWaiting = () => {
+    if (!isActive) return;
+    setBuffering(true);
+    // Adaptive downgrade: if HD stalls >1.8s on auto mode and an SD variant exists, switch smoothly!
+    if (qualityMode === 'auto' && resolvedQuality === 'hd' && submission.hasSdVariant && !adaptiveOverrideSd) {
+      if (stallTimerRef.current) window.clearTimeout(stallTimerRef.current);
+      stallTimerRef.current = window.setTimeout(() => {
+        const el = videoRef.current;
+        const resumeAt = el?.currentTime || 0;
+        setAdaptiveOverrideSd(true);
+        window.setTimeout(() => {
+          if (videoRef.current && resumeAt > 0.2) {
+            try {
+              videoRef.current.currentTime = resumeAt;
+            } catch {
+              // ignore seek before ready
+            }
+          }
+        }, 120);
+      }, 1800);
+    }
+  };
+
+  const handlePlaying = () => {
+    setPaused(false);
+    setHasFirstFrame(true);
+    setBuffering(false);
+    setLoadError(false);
+    if (stallTimerRef.current) {
+      window.clearTimeout(stallTimerRef.current);
+      stallTimerRef.current = null;
+    }
+    if (isActive && !readyFiredRef.current) {
+      readyFiredRef.current = true;
+      onActiveReady();
+    }
+    // Warm watched-video cache in background for instant replay
+    if (submission.videoUrl) {
+      const url = buildVideoStreamUrl(submission.videoUrl, resolvedQuality, submission.hasSdVariant);
+      void cacheWatchedVideo(url);
+    }
+  };
+
+  // Far-away cards render ONLY their lightweight thumbnail poster — zero video decoders or network calls!
+  if (!isNearby) {
+    return (
+      <div style={{ position: 'relative', width: '100%', height: '100%', background: '#05050b' }}>
+        {submission.posterDataUrl ? (
+          <img
+            src={submission.posterDataUrl}
+            alt={submission.caption}
+            loading="lazy"
+            decoding="async"
+            className="cq-reel-img"
+          />
+        ) : (
+          <div style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', color: 'var(--text-muted)' }}>
+            <Film size={32} />
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div style={{ position: 'relative', width: '100%', height: '100%', background: '#040409' }}>
+      {/* Instant thumbnail overlay displayed immediately until first video frame renders */}
+      {submission.posterDataUrl && (
+        <img
+          src={submission.posterDataUrl}
+          alt=""
+          aria-hidden="true"
+          decoding="async"
+          className="cq-reel-img"
+          style={{
+            position: 'absolute',
+            inset: 0,
+            opacity: hasFirstFrame ? 0 : 1,
+            transition: 'opacity 0.18s ease-out',
+            pointerEvents: 'none',
+            zIndex: 1,
+          }}
+        />
+      )}
+
       <video
         ref={videoRef}
-        src={src}
-        poster={poster || undefined}
+        src={streamUrl}
+        poster={submission.posterDataUrl || undefined}
         playsInline
+        webkit-playsinline="true"
+        x-webkit-airplay="allow"
         loop
         muted={muted}
-        preload="metadata"
+        preload={isActive ? 'auto' : 'metadata'}
         className="cq-reel-img"
+        style={{ position: 'relative', zIndex: 2 }}
         onClick={togglePlay}
-        onPlay={() => setPaused(false)}
-        onPause={() => setPaused(true)}
-        onTimeUpdate={(e) => {
-          const v = e.currentTarget;
-          if (v.duration && Number.isFinite(v.duration)) {
-            setProgress(Math.min(100, (v.currentTime / v.duration) * 100));
+        onLoadedData={() => setHasFirstFrame(true)}
+        onCanPlay={() => {
+          setHasFirstFrame(true);
+          setBuffering(false);
+          if (isActive && !readyFiredRef.current) {
+            readyFiredRef.current = true;
+            onActiveReady();
           }
         }}
-        onError={() => setLoadError(true)}
+        onPlaying={handlePlaying}
+        onWaiting={handleWaiting}
+        onPause={() => setPaused(true)}
+        onTimeUpdate={(e) => {
+          // Direct DOM transform avoids React re-renders 4x/sec -> silky 60 FPS on iPhone!
+          const v = e.currentTarget;
+          if (progressBarRef.current && v.duration && Number.isFinite(v.duration)) {
+            const frac = Math.min(1, Math.max(0, v.currentTime / v.duration));
+            progressBarRef.current.style.transform = `scaleX(${frac})`;
+          }
+        }}
+        onError={() => {
+          setBuffering(false);
+          setLoadError(true);
+        }}
       />
 
-      {paused && !loadError && (
+      {buffering && isActive && !loadError && (
+        <div
+          aria-label="Buffering video"
+          style={{
+            position: 'absolute',
+            left: '50%',
+            top: '46%',
+            transform: 'translate(-50%, -50%)',
+            padding: '8px 14px',
+            borderRadius: 999,
+            background: 'rgba(6, 6, 14, 0.72)',
+            border: '1px solid rgba(0, 229, 255, 0.45)',
+            fontSize: '0.76rem',
+            fontWeight: 700,
+            color: 'var(--blue-400)',
+            zIndex: 4,
+            pointerEvents: 'none',
+          }}
+        >
+          Buffering...
+        </div>
+      )}
+
+      {paused && !buffering && !loadError && (
         <button
           type="button"
           onClick={togglePlay}
@@ -167,7 +338,7 @@ const VerticalVideoPlayer: React.FC<VerticalVideoPlayerProps> = ({
         </div>
       )}
 
-      {/* Mute / Unmute + Duration HUD */}
+      {/* Adaptive Quality Badge + Duration + Mute/Unmute HUD */}
       <div
         style={{
           position: 'absolute',
@@ -179,11 +350,37 @@ const VerticalVideoPlayer: React.FC<VerticalVideoPlayerProps> = ({
           zIndex: 5,
         }}
       >
-        {durationSec ? (
-          <span className="cq-pill muted" style={{ background: 'rgba(6,6,14,0.75)', backdropFilter: 'blur(8px)' }}>
-            <Film size={11} /> {formatDuration(durationSec)}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setAdaptiveOverrideSd(false);
+            onCycleQuality();
+          }}
+          title="Switch streaming quality (Auto / 720p HD / 480p Fast)"
+          className="cq-pill muted"
+          style={{
+            background: 'rgba(6,6,14,0.78)',
+            backdropFilter: 'blur(8px)',
+            cursor: 'pointer',
+            borderColor: resolvedQuality === 'hd' ? 'rgba(0,229,255,0.45)' : 'rgba(245,197,66,0.45)',
+            color: resolvedQuality === 'hd' ? '#a5f3fc' : '#fef08a',
+          }}
+        >
+          <Gauge size={11} />
+          {qualityMode === 'auto'
+            ? `AUTO ${resolvedQuality === 'hd' ? '720p' : '480p'}`
+            : resolvedQuality === 'hd'
+            ? '720p HD'
+            : '480p Fast'}
+        </button>
+
+        {submission.videoDurationSec ? (
+          <span className="cq-pill muted" style={{ background: 'rgba(6,6,14,0.78)', backdropFilter: 'blur(8px)' }}>
+            <Film size={11} /> {formatDuration(submission.videoDurationSec)}
           </span>
         ) : null}
+
         <button
           type="button"
           aria-label={muted ? 'Unmute video' : 'Mute video'}
@@ -206,7 +403,7 @@ const VerticalVideoPlayer: React.FC<VerticalVideoPlayerProps> = ({
         </button>
       </div>
 
-      {/* Slim TikTok-style playback progress bar */}
+      {/* GPU-composited scaleX progress bar (zero React re-renders during playback!) */}
       <div
         style={{
           position: 'absolute',
@@ -219,11 +416,14 @@ const VerticalVideoPlayer: React.FC<VerticalVideoPlayerProps> = ({
         }}
       >
         <div
+          ref={progressBarRef}
           style={{
-            width: `${progress}%`,
+            width: '100%',
             height: '100%',
+            transformOrigin: 'left center',
+            transform: 'scaleX(0)',
+            willChange: 'transform',
             background: 'linear-gradient(90deg, var(--purple-500), var(--blue-400), var(--gold-400))',
-            transition: 'width 0.15s linear',
           }}
         />
       </div>
@@ -270,21 +470,95 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [mediaFilter, setMediaFilter] = useState<'all' | 'video' | 'photo'>('all');
   const [globalMuted, setGlobalMuted] = useState<boolean>(true);
+  const [qualityMode, setLocalQualityMode] = useState<VideoQualityMode>('auto');
+  const [activeIndex, setActiveIndex] = useState<number>(0);
+  const [activeVideoReady, setActiveVideoReady] = useState<boolean>(false);
   const [activeCommentSub, setActiveCommentSub] = useState<Submission | null>(null);
   const [commentText, setCommentText] = useState('');
   const [busyKey, setBusyKey] = useState<string | null>(null);
+
   const mountTimeRef = useRef<number>(Date.now());
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const cardRefs = useRef<Map<number, HTMLElement>>(new Map());
+
+  const filtered = useMemo(
+    () =>
+      submissions.filter((s) => {
+        if (s.status !== 'active') return false;
+        if (selectedCategory !== 'All' && s.category !== selectedCategory) return false;
+        if (mediaFilter !== 'all' && s.mediaType !== mediaFilter) return false;
+        return true;
+      }),
+    [submissions, selectedCategory, mediaFilter]
+  );
 
   useEffect(() => {
     mountTimeRef.current = Date.now();
+    setActiveIndex(0);
+    setActiveVideoReady(false);
+    scrollerRef.current?.scrollTo({ top: 0 });
   }, [selectedCategory, mediaFilter]);
 
-  const filtered = submissions.filter((s) => {
-    if (s.status !== 'active') return false;
-    if (selectedCategory !== 'All' && s.category !== selectedCategory) return false;
-    if (mediaFilter !== 'all' && s.mediaType !== mediaFilter) return false;
-    return true;
-  });
+  // Single IntersectionObserver on the feed tracks which reel card is currently visible
+  useEffect(() => {
+    const root = scrollerRef.current;
+    if (!root || typeof IntersectionObserver === 'undefined' || filtered.length === 0) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        let bestIdx = -1;
+        let bestRatio = 0;
+        for (const entry of entries) {
+          if (entry.isIntersecting && entry.intersectionRatio > bestRatio) {
+            const idx = Number((entry.target as HTMLElement).dataset.reelIndex);
+            if (Number.isInteger(idx)) {
+              bestRatio = entry.intersectionRatio;
+              bestIdx = idx;
+            }
+          }
+        }
+        if (bestIdx >= 0 && bestRatio >= 0.55) {
+          setActiveIndex((prev) => {
+            if (prev !== bestIdx) setActiveVideoReady(false);
+            return bestIdx;
+          });
+        }
+      },
+      { root, threshold: [0.55, 0.8] }
+    );
+
+    cardRefs.current.forEach((el) => observer.observe(el));
+    return () => observer.disconnect();
+  }, [filtered]);
+
+  // Preload the next 2 videos ONLY after currently visible video starts (or 350ms fallback) so active playback always has priority!
+  useEffect(() => {
+    if (filtered.length <= 1) return;
+    const currentItem = filtered[activeIndex];
+    const shouldWaitForActive = currentItem?.mediaType === 'video' && !activeVideoReady;
+    const delayMs = shouldWaitForActive ? 380 : 40;
+
+    const timer = window.setTimeout(() => {
+      const q = resolveAdaptiveQuality(qualityMode);
+      const nextCandidates = [filtered[activeIndex + 1], filtered[activeIndex + 2]].filter(Boolean);
+      for (const nextSub of nextCandidates) {
+        if (nextSub.mediaType === 'video' && nextSub.videoUrl) {
+          const url = buildVideoStreamUrl(nextSub.videoUrl, q, nextSub.hasSdVariant);
+          void preloadVideoHead(url);
+        }
+      }
+    }, delayMs);
+
+    return () => window.clearTimeout(timer);
+  }, [activeIndex, activeVideoReady, filtered, qualityMode]);
+
+  const cycleQuality = () => {
+    setLocalQualityMode((prev) => {
+      const next: VideoQualityMode = prev === 'auto' ? 'hd' : prev === 'hd' ? 'sd' : 'auto';
+      setQualityMode(next);
+      return next;
+    });
+  };
 
   const feedAds = ads.filter((a) => a.active && a.placement === 'feed');
 
@@ -373,26 +647,46 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
               </div>
             </div>
           ) : (
-            <div className="cq-vertical-scroller">
-              {filtered.map((sub) => {
+            <div ref={scrollerRef} className="cq-vertical-scroller">
+              {filtered.map((sub, idx) => {
                 const isLiked = likedIds.has(sub.id);
                 const isVoted = votedSubmissionIds.has(sub.id);
                 const isFollowing = followingIds.has(sub.authorId);
                 const isOwn = currentUserId === sub.authorId;
                 const isVideo = sub.mediaType === 'video' && Boolean(sub.videoUrl);
+                const isActive = idx === activeIndex;
+                // Only mount live <video> elements for active, previous 1, and next 2 cards!
+                const isNearby = idx >= activeIndex - 1 && idx <= activeIndex + 2;
 
                 return (
-                  <article key={sub.id} className="cq-reel-card">
+                  <article
+                    key={sub.id}
+                    data-reel-index={idx}
+                    ref={(el) => {
+                      if (el) cardRefs.current.set(idx, el);
+                      else cardRefs.current.delete(idx);
+                    }}
+                    className="cq-reel-card"
+                  >
                     {isVideo ? (
                       <VerticalVideoPlayer
-                        src={sub.videoUrl!}
-                        poster={sub.posterDataUrl}
-                        durationSec={sub.videoDurationSec}
+                        submission={sub}
+                        isActive={isActive}
+                        isNearby={isNearby}
                         muted={globalMuted}
+                        qualityMode={qualityMode}
+                        onCycleQuality={cycleQuality}
                         onToggleMute={() => setGlobalMuted((m) => !m)}
+                        onActiveReady={() => setActiveVideoReady(true)}
                       />
                     ) : (
-                      <img src={sub.mediaDataUrl} alt={sub.caption} className="cq-reel-img" />
+                      <img
+                        src={sub.mediaDataUrl}
+                        alt={sub.caption}
+                        loading={isNearby ? 'eager' : 'lazy'}
+                        decoding="async"
+                        className="cq-reel-img"
+                      />
                     )}
                     <div className="cq-reel-gradient" />
 
@@ -531,10 +825,10 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
           <div className="cq-card">
             <span className="cq-pill gold" style={{ marginBottom: 10 }}>Video &amp; Photo Studio</span>
             <h3 style={{ fontFamily: 'var(--font-display)', fontSize: '1.05rem', marginBottom: 6 }}>
-              Short Video Challenges Are Live
+              Instant Adaptive Video Streaming
             </h3>
             <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              Record directly from your iPhone or Android camera or upload MP4/MOV clips (5 seconds to 3 minutes) with automatic optimization and smooth vertical streaming.
+              Record directly from your iPhone or Android camera or upload MP4/MOV clips (5s–3m, up to 100 MB). Videos stream progressively with automatic 720p/480p quality adaptation and next-video preloading.
             </p>
           </div>
 
