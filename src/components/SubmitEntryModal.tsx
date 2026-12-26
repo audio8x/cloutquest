@@ -13,7 +13,9 @@ import {
   RotateCcw,
   Trash2,
 } from 'lucide-react';
-import { Challenge, Team } from '../types';
+import { auth } from '../firebase';
+import { insertSupabaseVideoEntry } from '../supabase';
+import { Challenge, PublicProfile, Submission, Team } from '../types';
 import { compressImageFile, formatBytes } from '../utils/imageCompress';
 import {
   formatDuration,
@@ -28,6 +30,7 @@ import { apiRequest } from '../utils/api';
 interface SubmitEntryModalProps {
   challenges: Challenge[];
   myTeams: Team[];
+  currentProfile: PublicProfile | null;
   initialChallengeId?: string;
   initialMode?: 'video' | 'photo';
   onClose: () => void;
@@ -40,7 +43,7 @@ interface SubmitEntryModalProps {
     compressedBytes: number;
     teamId?: string;
   }) => Promise<void>;
-  onVideoPublished: (xpEarned: number) => void;
+  onVideoPublished: (submission: Submission, xpEarned: number) => void;
 }
 
 const INITIAL_UPLOAD_STATE: UploadProgressState = {
@@ -59,6 +62,7 @@ const INITIAL_UPLOAD_STATE: UploadProgressState = {
 export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
   challenges,
   myTeams,
+  currentProfile,
   initialChallengeId,
   initialMode = 'video',
   onClose,
@@ -112,15 +116,15 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
     };
   }, []);
 
-  // Auto-publish if the user clicked Publish while video was still uploading/processing
+  // Auto-publish if the user queued publish while uploading (or already had a caption before selecting video)
   useEffect(() => {
     if (queuedAutoPublish && uploadState.phase === 'ready' && uploadState.uploadId && !publishing) {
       setQueuedAutoPublish(false);
-      publishReadyVideo(uploadState.uploadId);
+      void publishReadyVideo(uploadState);
     } else if (queuedAutoPublish && (uploadState.phase === 'error' || uploadState.phase === 'cancelled')) {
       setQueuedAutoPublish(false);
     }
-  }, [queuedAutoPublish, uploadState.phase, uploadState.uploadId, publishing]);
+  }, [queuedAutoPublish, uploadState, publishing]);
 
   const stopCameraStream = () => {
     if (recTimerRef.current) {
@@ -168,7 +172,7 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
     }
   };
 
-  const startBackgroundUpload = async (file: File, meta: VideoMetadata, resumeId?: string | null) => {
+  const startBackgroundUpload = async (file: File, meta: VideoMetadata, resume = false) => {
     const signedIn = await onEnsureSignedIn();
     if (!signedIn) {
       setUploadState({
@@ -186,7 +190,7 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
         setUploadState(nextState);
         if (nextState.error) setErrorMsg(nextState.error);
       },
-      resumeId
+      resume
     );
   };
 
@@ -201,8 +205,12 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
       setVideoFile(file);
       setVideoMeta(meta);
       setVideoPreviewUrl(previewUrl);
-      // Immediately start resumable background upload while user writes caption!
-      void startBackgroundUpload(file, meta, null);
+      // If user already wrote a caption before picking the video, queue auto-publish automatically!
+      if (caption.trim().length >= 2) {
+        setQueuedAutoPublish(true);
+      }
+      // Immediately start direct-to-storage resumable background upload while user writes caption!
+      void startBackgroundUpload(file, meta, false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not read selected video.');
     }
@@ -211,7 +219,7 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
   const handleResumeUpload = () => {
     if (!videoFile || !videoMeta) return;
     setErrorMsg('');
-    void startBackgroundUpload(videoFile, videoMeta, uploadState.uploadId);
+    void startBackgroundUpload(videoFile, videoMeta, true);
   };
 
   const handleCancelUpload = async () => {
@@ -308,21 +316,66 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
     }
   };
 
-  const publishReadyVideo = async (readyUploadId: string) => {
+  const publishReadyVideo = async (readyState: UploadProgressState) => {
+    if (!readyState.uploadId || !readyState.videoUrl || !readyState.storagePath) {
+      setErrorMsg('Upload is missing storage URL. Tap Resume Upload to finish.');
+      return;
+    }
+    const selectedChallenge = activeChallenges.find((c) => c.id === challengeId) || activeChallenges[0];
+    if (!selectedChallenge) {
+      setErrorMsg('Please select an active challenge.');
+      return;
+    }
+    const user = auth.currentUser;
+    if (!user) {
+      setErrorMsg('Please sign in with Google to publish.');
+      return;
+    }
+
     setPublishing(true);
     setErrorMsg('');
     try {
-      const res = await apiRequest<{ xpEarned: number }>(`/api/uploads/video/${readyUploadId}/publish`, {
-        method: 'POST',
-        body: {
-          challengeId,
-          caption: caption.trim(),
-          teamId: teamId || '',
-        },
+      const authorName =
+        currentProfile?.displayName ||
+        user.displayName ||
+        (user.email ? user.email.split('@')[0] : 'Creator');
+      const authorHandle =
+        currentProfile?.handle ||
+        authorName.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 20) ||
+        `player_${user.uid.slice(0, 6).toLowerCase()}`;
+      const authorAvatar =
+        currentProfile?.avatarUrl ||
+        (user.photoURL && user.photoURL.startsWith('https://') ? user.photoURL : '');
+
+      const created = await insertSupabaseVideoEntry({
+        id: readyState.uploadId,
+        challengeId: selectedChallenge.id,
+        challengeTitle: selectedChallenge.title,
+        category: selectedChallenge.category,
+        authorId: user.uid,
+        authorName,
+        authorHandle,
+        authorAvatar,
+        caption: caption.trim(),
+        videoUrl: readyState.videoUrl,
+        storagePath: readyState.storagePath,
+        posterUrl: readyState.posterUrl || '',
+        mimeType: readyState.mimeType || videoMeta?.mimeType || 'video/mp4',
+        durationSec: readyState.durationSec || videoMeta?.durationSec || 15,
+        originalBytes: videoFile?.size || readyState.totalBytes,
+        compressedBytes: readyState.finalBytes || readyState.totalBytes,
+        teamId: teamId || '',
       });
-      // Clear uploader ref so unmount cleanup does not delete the published video
+
+      // Best-effort XP & challenge entry count credit (non-blocking, never stalls publish!)
+      void apiRequest('/api/video-xp-credit', {
+        method: 'POST',
+        body: { challengeId: selectedChallenge.id, teamId: teamId || '' },
+      }).catch(() => {});
+
+      // Clear uploader ref so unmount cleanup does not delete the newly published cloud video
       uploaderRef.current = new ResumableVideoUploader();
-      onVideoPublished(res.xpEarned);
+      onVideoPublished(created, Number(selectedChallenge.xpReward) || 120);
       onClose();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not publish video.');
@@ -374,7 +427,7 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
     }
 
     if (uploadState.phase === 'ready' && uploadState.uploadId) {
-      await publishReadyVideo(uploadState.uploadId);
+      await publishReadyVideo(uploadState);
       return;
     }
 
@@ -584,7 +637,7 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
                     {videoPreviewUrl && (
                       <video
                         src={videoPreviewUrl}
-                        poster={uploadState.posterDataUrl || undefined}
+                        poster={uploadState.posterUrl || undefined}
                         controls
                         playsInline
                         preload="metadata"
@@ -617,9 +670,9 @@ export const SubmitEntryModal: React.FC<SubmitEntryModalProps> = ({
                         {uploadState.phase === 'uploading'
                           ? `Part ${uploadState.currentChunk}/${uploadState.totalChunks} • Write your caption below while uploading`
                           : uploadState.phase === 'processing'
-                          ? 'Server converting to universal H.264 MP4 + AAC'
-                          : uploadState.durationSec
-                          ? `${formatDuration(uploadState.durationSec)} • H.264 MP4 Ready`
+                          ? 'Optimizing large video to crisp 720p H.264 MP4...'
+                          : uploadState.phase === 'ready'
+                          ? `${formatDuration(uploadState.durationSec || videoMeta?.durationSec || 15)} • Cloud Video Ready`
                           : videoMeta?.durationSec
                           ? `${formatDuration(videoMeta.durationSec)} • ${videoMeta.extension.toUpperCase()}`
                           : `${videoMeta?.extension.toUpperCase() || 'VIDEO'} • ${formatBytes(videoFile.size)}`}

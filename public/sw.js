@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'cloutquest-shell-v2';
+const SHELL_CACHE = 'cloutquest-shell-v3';
 const VIDEO_CACHE = 'cloutquest-videos-v1';
 const MAX_CACHED_VIDEO_ENTRIES = 16;
 

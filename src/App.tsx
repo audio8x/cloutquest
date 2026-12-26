@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { collection, doc, onSnapshot, query, where } from 'firebase/firestore';
 import {
@@ -27,6 +27,16 @@ import {
   signInWithGoogle,
   signOutUser,
 } from './firebase';
+import {
+  castSupabaseVideoVote,
+  fetchMySupabaseEngagements,
+  fetchSupabaseVideoComments,
+  fetchSupabaseVideoEntries,
+  incrementSupabaseVideoShare,
+  postSupabaseVideoComment,
+  reportSupabaseVideo,
+  toggleSupabaseVideoLike,
+} from './supabase';
 import {
   ActiveTab,
   AdPlacement,
@@ -73,14 +83,18 @@ export default function App() {
 
   const [profiles, setProfiles] = useState<PublicProfile[]>([]);
   const [challenges, setChallenges] = useState<Challenge[]>([]);
-  const [submissions, setSubmissions] = useState<Submission[]>([]);
-  const [comments, setComments] = useState<CommentItem[]>([]);
+  const [firestoreSubmissions, setFirestoreSubmissions] = useState<Submission[]>([]);
+  const [supabaseVideos, setSupabaseVideos] = useState<Submission[]>([]);
+  const [firestoreComments, setFirestoreComments] = useState<CommentItem[]>([]);
+  const [supabaseComments, setSupabaseComments] = useState<CommentItem[]>([]);
   const [battles, setBattles] = useState<Battle[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
   const [ads, setAds] = useState<AdPlacement[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
-  const [likedIds, setLikedIds] = useState<Set<string>>(new Set());
-  const [votedSubmissionIds, setVotedSubmissionIds] = useState<Set<string>>(new Set());
+  const [firestoreLikedIds, setFirestoreLikedIds] = useState<Set<string>>(new Set());
+  const [supabaseLikedIds, setSupabaseLikedIds] = useState<Set<string>>(new Set());
+  const [firestoreVotedSubmissionIds, setFirestoreVotedSubmissionIds] = useState<Set<string>>(new Set());
+  const [supabaseVotedSubmissionIds, setSupabaseVotedSubmissionIds] = useState<Set<string>>(new Set());
   const [votedBattleIds, setVotedBattleIds] = useState<Set<string>>(new Set());
   const [followingIds, setFollowingIds] = useState<Set<string>>(new Set());
   const [inviteUses, setInviteUses] = useState<number>(0);
@@ -110,6 +124,19 @@ export default function App() {
     }, 4200);
   };
 
+  const refreshSupabaseFeed = useCallback(async () => {
+    try {
+      const [videos, vidComments] = await Promise.all([
+        fetchSupabaseVideoEntries(),
+        fetchSupabaseVideoComments(),
+      ]);
+      setSupabaseVideos(videos);
+      setSupabaseComments(vidComments);
+    } catch {
+      // Gracefully keep existing feed if Supabase policies are still initializing
+    }
+  }, []);
+
   // Capture ?invite=CODE from URL
   const pendingInviteCode = useMemo(() => {
     const params = new URLSearchParams(window.location.search);
@@ -125,6 +152,15 @@ export default function App() {
     window.addEventListener('beforeinstallprompt', onInstallPrompt);
     return () => window.removeEventListener('beforeinstallprompt', onInstallPrompt);
   }, []);
+
+  // Load Supabase direct-storage video feed & keep fresh
+  useEffect(() => {
+    void refreshSupabaseFeed();
+    const timer = window.setInterval(() => {
+      void refreshSupabaseFeed();
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, [refreshSupabaseFeed]);
 
   // Public discovery listeners (active public data only — matches firestore.rules)
   useEffect(() => {
@@ -147,7 +183,7 @@ export default function App() {
       onSnapshot(
         query(collection(db, 'submissions'), where('status', '==', 'active')),
         (snap) =>
-          setSubmissions(
+          setFirestoreSubmissions(
             snap.docs
               .map((d) => d.data() as Submission)
               .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
@@ -157,7 +193,7 @@ export default function App() {
       onSnapshot(
         collection(db, 'comments'),
         (snap) =>
-          setComments(
+          setFirestoreComments(
             snap.docs
               .map((d) => d.data() as CommentItem)
               .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''))
@@ -199,8 +235,10 @@ export default function App() {
       setAccount(null);
       setProfile(null);
       setNotifications([]);
-      setLikedIds(new Set());
-      setVotedSubmissionIds(new Set());
+      setFirestoreLikedIds(new Set());
+      setSupabaseLikedIds(new Set());
+      setFirestoreVotedSubmissionIds(new Set());
+      setSupabaseVotedSubmissionIds(new Set());
       setVotedBattleIds(new Set());
       setFollowingIds(new Set());
       setInviteUses(0);
@@ -211,6 +249,11 @@ export default function App() {
       clearPrivate();
       setFirebaseUser(user);
       if (!user) return;
+
+      void fetchMySupabaseEngagements().then(({ likedIds: sbLikes, votedIds: sbVotes }) => {
+        setSupabaseLikedIds(new Set(sbLikes));
+        setSupabaseVotedSubmissionIds(new Set(sbVotes));
+      });
 
       try {
         const res = await apiRequest<{
@@ -257,7 +300,7 @@ export default function App() {
         ),
         onSnapshot(
           query(collection(db, 'likes'), where('userId', '==', user.uid)),
-          (snap) => setLikedIds(new Set(snap.docs.map((d) => String(d.data().submissionId)))),
+          (snap) => setFirestoreLikedIds(new Set(snap.docs.map((d) => String(d.data().submissionId)))),
           (err) => handleFirestoreError(err, OperationType.LIST, 'likes')
         ),
         onSnapshot(
@@ -270,7 +313,7 @@ export default function App() {
               if (v.targetType === 'submission') subSet.add(String(v.targetId));
               if (v.targetType === 'battle') batSet.add(String(v.targetId));
             });
-            setVotedSubmissionIds(subSet);
+            setFirestoreVotedSubmissionIds(subSet);
             setVotedBattleIds(batSet);
           },
           (err) => handleFirestoreError(err, OperationType.LIST, 'votes')
@@ -320,6 +363,38 @@ export default function App() {
     return true;
   };
 
+  // Merge direct-storage Supabase videos with existing Firestore entries (deduplicated, newest first)
+  const submissions = useMemo(() => {
+    const byId = new Map<string, Submission>();
+    for (const s of firestoreSubmissions) byId.set(s.id, s);
+    for (const v of supabaseVideos) byId.set(v.id, v);
+    return Array.from(byId.values()).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  }, [firestoreSubmissions, supabaseVideos]);
+
+  const comments = useMemo(() => {
+    const byId = new Map<string, CommentItem>();
+    for (const c of firestoreComments) byId.set(c.id, c);
+    for (const c of supabaseComments) byId.set(c.id, c);
+    return Array.from(byId.values()).sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+  }, [firestoreComments, supabaseComments]);
+
+  const likedIds = useMemo(() => {
+    const s = new Set<string>(firestoreLikedIds);
+    supabaseLikedIds.forEach((id) => s.add(id));
+    return s;
+  }, [firestoreLikedIds, supabaseLikedIds]);
+
+  const votedSubmissionIds = useMemo(() => {
+    const s = new Set<string>(firestoreVotedSubmissionIds);
+    supabaseVotedSubmissionIds.forEach((id) => s.add(id));
+    return s;
+  }, [firestoreVotedSubmissionIds, supabaseVotedSubmissionIds]);
+
+  const isSupabaseVideoId = useCallback(
+    (submissionId: string) => supabaseVideos.some((v) => v.id === submissionId),
+    [supabaseVideos]
+  );
+
   const commentsBySubmission = useMemo(() => {
     const map: Record<string, CommentItem[]> = {};
     for (const c of comments) {
@@ -344,9 +419,31 @@ export default function App() {
     }
   };
 
-  // Action Handlers (every action backed by real authenticated server API)
+  // Action Handlers (backed by Supabase for direct-storage videos & Cloud Run API for core features)
   const handleLike = async (submissionId: string) => {
     if (!(await ensureSignedIn())) return;
+    if (isSupabaseVideoId(submissionId)) {
+      try {
+        const currentlyLiked = supabaseLikedIds.has(submissionId);
+        const nowLiked = await toggleSupabaseVideoLike(submissionId, currentlyLiked);
+        setSupabaseLikedIds((prev) => {
+          const next = new Set(prev);
+          if (nowLiked) next.add(submissionId);
+          else next.delete(submissionId);
+          return next;
+        });
+        setSupabaseVideos((prev) =>
+          prev.map((v) =>
+            v.id === submissionId
+              ? { ...v, likeCount: Math.max(0, (v.likeCount || 0) + (nowLiked ? 1 : -1)) }
+              : v
+          )
+        );
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Like failed.', true);
+      }
+      return;
+    }
     try {
       await apiRequest(`/api/submissions/${submissionId}/like`, { method: 'POST' });
     } catch (err) {
@@ -356,6 +453,32 @@ export default function App() {
 
   const handleVoteSubmission = async (submissionId: string, dwellMs: number) => {
     if (!(await ensureSignedIn())) return;
+    if (isSupabaseVideoId(submissionId)) {
+      const target = supabaseVideos.find((v) => v.id === submissionId);
+      if (target && auth.currentUser && target.authorId === auth.currentUser.uid) {
+        notify('You cannot vote on your own entry.', true);
+        return;
+      }
+      if (supabaseVotedSubmissionIds.has(submissionId)) {
+        notify('You already cast your verified vote on this video.', true);
+        return;
+      }
+      if (dwellMs < 800) {
+        notify('Watch the video for a moment before casting a verified vote.', true);
+        return;
+      }
+      try {
+        await castSupabaseVideoVote(submissionId);
+        setSupabaseVotedSubmissionIds((prev) => new Set(prev).add(submissionId));
+        setSupabaseVideos((prev) =>
+          prev.map((v) => (v.id === submissionId ? { ...v, voteCount: (v.voteCount || 0) + 1 } : v))
+        );
+        notify('Verified vote recorded! +10 XP');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Vote rejected.', true);
+      }
+      return;
+    }
     try {
       const res = await apiRequest<{ xpEarned: number }>('/api/votes', {
         method: 'POST',
@@ -375,6 +498,26 @@ export default function App() {
 
   const handleComment = async (submissionId: string, body: string) => {
     if (!(await ensureSignedIn())) return;
+    if (isSupabaseVideoId(submissionId)) {
+      try {
+        const user = auth.currentUser;
+        const authorName =
+          profile?.displayName || user?.displayName || (user?.email ? user.email.split('@')[0] : 'Creator');
+        const authorHandle =
+          profile?.handle ||
+          authorName.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 20) ||
+          'creator';
+        await postSupabaseVideoComment(submissionId, body, authorName, authorHandle);
+        setSupabaseVideos((prev) =>
+          prev.map((v) => (v.id === submissionId ? { ...v, commentCount: (v.commentCount || 0) + 1 } : v))
+        );
+        void refreshSupabaseFeed();
+        notify('Comment posted! +5 XP');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Comment failed.', true);
+      }
+      return;
+    }
     try {
       await apiRequest(`/api/submissions/${submissionId}/comments`, { method: 'POST', body: { body } });
       notify('Comment posted! +5 XP');
@@ -392,7 +535,14 @@ export default function App() {
         await navigator.clipboard.writeText(shareUrl);
         notify('Share link copied to clipboard!');
       }
-      await apiRequest(`/api/submissions/${sub.id}/share`, { method: 'POST', requireAuth: false });
+      if (isSupabaseVideoId(sub.id)) {
+        await incrementSupabaseVideoShare(sub.id);
+        setSupabaseVideos((prev) =>
+          prev.map((v) => (v.id === sub.id ? { ...v, shareCount: (v.shareCount || 0) + 1 } : v))
+        );
+      } else {
+        await apiRequest(`/api/submissions/${sub.id}/share`, { method: 'POST', requireAuth: false });
+      }
     } catch {
       notify('Share link ready: ' + shareUrl);
     }
@@ -594,10 +744,22 @@ export default function App() {
     if (!reportTarget) return;
     if (!(await ensureSignedIn())) return;
     try {
-      await apiRequest('/api/reports', {
-        method: 'POST',
-        body: { ...reportTarget, reason: reportReason, details: reportDetails },
-      });
+      if (reportTarget.targetType === 'submission' && isSupabaseVideoId(reportTarget.targetId)) {
+        const user = auth.currentUser;
+        await reportSupabaseVideo({
+          targetType: 'submission',
+          targetId: reportTarget.targetId,
+          targetAuthorId: reportTarget.targetAuthorId,
+          reporterName: profile?.displayName || user?.displayName || 'Member',
+          reason: reportReason,
+          details: reportDetails,
+        });
+      } else {
+        await apiRequest('/api/reports', {
+          method: 'POST',
+          body: { ...reportTarget, reason: reportReason, details: reportDetails },
+        });
+      }
       notify('Report sent to CloutQuest moderation.');
       setReportTarget(null);
       setReportDetails('');
@@ -956,14 +1118,17 @@ export default function App() {
         <SubmitEntryModal
           challenges={challenges}
           myTeams={myTeams}
+          currentProfile={profile}
           initialChallengeId={submitChallengeId}
           initialMode={submitMode}
           onClose={() => setShowSubmitModal(false)}
           onEnsureSignedIn={ensureSignedIn}
           onSubmitPhoto={handleCreateSubmission}
-          onVideoPublished={(xpEarned) => {
+          onVideoPublished={(newSubmission, xpEarned) => {
+            setSupabaseVideos((prev) => [newSubmission, ...prev.filter((v) => v.id !== newSubmission.id)]);
             notify(`Video published to the Discovery Feed! +${xpEarned} XP`);
             setActiveTab('feed');
+            void refreshSupabaseFeed();
           }}
         />
       )}

@@ -344,4 +344,13 @@ AS $$
   WHERE id = p_entry_id AND status = 'active';
 $$;
 
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
+GRANT SELECT ON public.video_entries, public.video_comments TO anon, authenticated;
+GRANT INSERT, UPDATE, DELETE ON public.video_entries TO authenticated;
+GRANT SELECT, INSERT, DELETE ON public.video_likes TO authenticated;
+GRANT SELECT, INSERT ON public.video_votes TO authenticated;
+GRANT INSERT, DELETE ON public.video_comments TO authenticated;
+GRANT SELECT, INSERT, UPDATE ON public.video_reports TO authenticated;
 GRANT EXECUTE ON FUNCTION public.increment_video_share(text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.cq_uid() TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.cq_is_owner() TO anon, authenticated;

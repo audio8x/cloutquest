@@ -144,6 +144,14 @@ async function grantXpAndBadges(uid, xpDelta, newBadgeIds = [], counterUpdates =
   });
 }
 
+function withTimeout(promise, ms, label = 'Database operation') {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
+
 async function requireAuth(req, res, next) {
   try {
     const authHeader = req.headers.authorization || '';
@@ -153,11 +161,20 @@ async function requireAuth(req, res, next) {
     }
     const decoded = await adminAuth.verifyIdToken(match[1]);
     req.user = decoded;
-    const userDoc = await db.collection('users').doc(decoded.uid).get();
-    if (userDoc.exists && userDoc.data()?.suspended) {
-      return res.status(403).json({ error: 'Your account is currently suspended by moderation.' });
+    try {
+      const userDoc = await withTimeout(
+        db.collection('users').doc(decoded.uid).get(),
+        5000,
+        'User lookup'
+      );
+      if (userDoc.exists && userDoc.data()?.suspended) {
+        return res.status(403).json({ error: 'Your account is currently suspended by moderation.' });
+      }
+      req.userAccount = userDoc.exists ? userDoc.data() : null;
+    } catch (lookupErr) {
+      console.warn('requireAuth Firestore lookup degraded:', lookupErr.message);
+      req.userAccount = null;
     }
-    req.userAccount = userDoc.exists ? userDoc.data() : null;
     return next();
   } catch (err) {
     console.error('Auth verification failed:', err.message);
@@ -178,7 +195,7 @@ const app = express();
 app.use(
   compression({
     filter: (req, res) => {
-      if (req.path.startsWith('/api/media/')) return false;
+      if (req.path.startsWith('/api/media/') || req.path.startsWith('/api/uploads/video/')) return false;
       return compression.filter(req, res);
     },
   })
@@ -198,51 +215,89 @@ app.get('/api/health', (_req, res) => {
 
 // 1. Bootstrap or sync user profile & handle referral invite code
 app.post('/api/auth/bootstrap', requireAuth, async (req, res) => {
+  const { uid, email = '', name = '', picture = '' } = req.user;
+  const normalizedEmail = email.toLowerCase();
+  const isOwner = normalizedEmail === OWNER_EMAIL;
+  const now = new Date().toISOString();
+  const myInviteCode = generateInviteCode(uid);
+  const displayNameFallback = (name || normalizedEmail.split('@')[0] || 'Challenger').slice(0, 60);
+
+  const buildFallbackAccount = () => ({
+    uid,
+    email: normalizedEmail,
+    role: isOwner ? 'owner' : 'user',
+    suspended: false,
+    lastCheckInDate: '',
+    inviteCode: myInviteCode,
+    redeemedInviteCode: '',
+    referredBy: '',
+    referralCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  const buildFallbackProfile = (role) => ({
+    uid,
+    displayName: displayNameFallback,
+    handle: sanitizeHandle(displayNameFallback, uid),
+    bio: 'Ready to dominate CloutQuest challenges.',
+    favoriteCategory: 'Creativity',
+    avatarUrl: typeof picture === 'string' && picture.startsWith('https://') ? picture : '',
+    bannerTheme: 'obsidian-purple',
+    xp: 100,
+    weeklyXp: 100,
+    level: 2,
+    rankTitle: computeLevel(100).rankTitle,
+    streakCount: 0,
+    longestStreak: 0,
+    badges: ['founder-member'],
+    followersCount: 0,
+    followingCount: 0,
+    entriesCount: 0,
+    votesCastCount: 0,
+    votesReceivedCount: 0,
+    likesReceivedCount: 0,
+    battleWins: 0,
+    battleLosses: 0,
+    isAdmin: role === 'owner' || role === 'admin',
+    updatedAt: now,
+  });
+
+  let accountData = buildFallbackAccount();
+  let profileData = buildFallbackProfile(accountData.role);
+  let referralApplied = false;
+
   try {
-    const { uid, email = '', name = '', picture = '' } = req.user;
-    const normalizedEmail = email.toLowerCase();
-    const isOwner = normalizedEmail === OWNER_EMAIL;
     const incomingInvite = typeof req.body?.inviteCode === 'string'
       ? req.body.inviteCode.trim().toUpperCase().slice(0, 24)
       : '';
 
     const userRef = db.collection('users').doc(uid);
     const profileRef = db.collection('publicProfiles').doc(uid);
-    const now = new Date().toISOString();
-    const myInviteCode = generateInviteCode(uid);
 
-    let accountData;
-    let profileData;
-    let referralApplied = false;
-
-    const existingUser = await userRef.get();
-    const existingProfile = await profileRef.get();
+    const [existingUser, existingProfile] = await withTimeout(
+      Promise.all([userRef.get(), profileRef.get()]),
+      6000,
+      'Bootstrap read'
+    );
 
     if (!existingUser.exists) {
-      accountData = {
-        uid,
-        email: normalizedEmail,
-        role: isOwner ? 'owner' : 'user',
-        suspended: false,
-        lastCheckInDate: '',
-        inviteCode: myInviteCode,
-        redeemedInviteCode: '',
-        referredBy: '',
-        referralCount: 0,
-        createdAt: now,
-        updatedAt: now,
-      };
-      await userRef.set(accountData);
-      await db.collection('invites').doc(myInviteCode).set({
-        code: myInviteCode,
-        inviterId: uid,
-        inviterName: (name || normalizedEmail.split('@')[0] || 'Creator').slice(0, 60),
-        usesCount: 0,
-        createdAt: now,
-      });
+      accountData = buildFallbackAccount();
+      await withTimeout(userRef.set(accountData), 6000, 'Create user');
+      await withTimeout(
+        db.collection('invites').doc(myInviteCode).set({
+          code: myInviteCode,
+          inviterId: uid,
+          inviterName: (name || normalizedEmail.split('@')[0] || 'Creator').slice(0, 60),
+          usesCount: 0,
+          createdAt: now,
+        }),
+        6000,
+        'Create invite'
+      );
     } else {
       accountData = existingUser.data();
-      const updates = { updatedAt: now };
+      const updates = {};
       if (isOwner && accountData.role !== 'owner') {
         updates.role = 'owner';
         accountData.role = 'owner';
@@ -250,58 +305,43 @@ app.post('/api/auth/bootstrap', requireAuth, async (req, res) => {
       if (!accountData.inviteCode) {
         updates.inviteCode = myInviteCode;
         accountData.inviteCode = myInviteCode;
-        await db.collection('invites').doc(myInviteCode).set({
-          code: myInviteCode,
-          inviterId: uid,
-          inviterName: (name || normalizedEmail.split('@')[0] || 'Creator').slice(0, 60),
-          usesCount: 0,
-          createdAt: now,
-        }, { merge: true });
+        await withTimeout(
+          db.collection('invites').doc(myInviteCode).set({
+            code: myInviteCode,
+            inviterId: uid,
+            inviterName: (name || normalizedEmail.split('@')[0] || 'Creator').slice(0, 60),
+            usesCount: 0,
+            createdAt: now,
+          }, { merge: true }),
+          6000,
+          'Sync invite'
+        );
       }
-      await userRef.update(updates);
+      // Only write when role or inviteCode actually changed (saves Firestore free-tier write quota!)
+      if (Object.keys(updates).length > 0) {
+        updates.updatedAt = now;
+        await withTimeout(userRef.update(updates), 6000, 'Update user');
+      }
     }
 
     if (!existingProfile.exists) {
-      const displayName = (name || normalizedEmail.split('@')[0] || 'Challenger').slice(0, 60);
-      const handle = sanitizeHandle(displayName, uid);
-      profileData = {
-        uid,
-        displayName,
-        handle,
-        bio: 'Ready to dominate CloutQuest challenges.',
-        favoriteCategory: 'Creativity',
-        avatarUrl: typeof picture === 'string' && picture.startsWith('https://') ? picture : '',
-        bannerTheme: 'obsidian-purple',
-        xp: 100,
-        weeklyXp: 100,
-        level: 2,
-        rankTitle: computeLevel(100).rankTitle,
-        streakCount: 0,
-        longestStreak: 0,
-        badges: ['founder-member'],
-        followersCount: 0,
-        followingCount: 0,
-        entriesCount: 0,
-        votesCastCount: 0,
-        votesReceivedCount: 0,
-        likesReceivedCount: 0,
-        battleWins: 0,
-        battleLosses: 0,
-        isAdmin: accountData.role === 'owner' || accountData.role === 'admin',
-        updatedAt: now,
-      };
-      await profileRef.set(profileData);
-      await createNotification(
-        uid,
-        'welcome',
-        'Welcome to CloutQuest! You earned +100 Starter XP and the Arena Member badge.',
-        'CloutQuest'
+      profileData = buildFallbackProfile(accountData.role);
+      await withTimeout(profileRef.set(profileData), 6000, 'Create profile');
+      await withTimeout(
+        createNotification(
+          uid,
+          'welcome',
+          'Welcome to CloutQuest! You earned +100 Starter XP and the Arena Member badge.',
+          'CloutQuest'
+        ),
+        6000,
+        'Welcome notification'
       );
     } else {
       profileData = existingProfile.data();
       const shouldBeAdmin = accountData.role === 'owner' || accountData.role === 'admin';
       if (Boolean(profileData.isAdmin) !== shouldBeAdmin) {
-        await profileRef.update({ isAdmin: shouldBeAdmin, updatedAt: now });
+        await withTimeout(profileRef.update({ isAdmin: shouldBeAdmin, updatedAt: now }), 6000, 'Sync admin flag');
         profileData.isAdmin = shouldBeAdmin;
       }
     }
@@ -309,30 +349,42 @@ app.post('/api/auth/bootstrap', requireAuth, async (req, res) => {
     // Apply referral code once for new accounts if valid and not self-referral
     if (incomingInvite && !accountData.redeemedInviteCode && incomingInvite !== accountData.inviteCode) {
       const inviteRef = db.collection('invites').doc(incomingInvite);
-      const inviteSnap = await inviteRef.get();
+      const inviteSnap = await withTimeout(inviteRef.get(), 5000, 'Lookup invite');
       if (inviteSnap.exists) {
         const inv = inviteSnap.data();
         if (inv.inviterId && inv.inviterId !== uid) {
-          await userRef.update({
-            redeemedInviteCode: incomingInvite,
-            referredBy: inv.inviterId,
-            updatedAt: now,
-          });
-          await inviteRef.update({ usesCount: FieldValue.increment(1) });
-          await db.collection('users').doc(inv.inviterId).update({
-            referralCount: FieldValue.increment(1),
-            updatedAt: now,
-          });
-          await grantXpAndBadges(uid, 100, ['invited-challenger']);
-          await grantXpAndBadges(inv.inviterId, 100, ['squad-recruiter']);
-          await createNotification(
-            inv.inviterId,
-            'invite',
-            `${profileData.displayName} joined CloutQuest using your invite link! (+100 XP)`,
-            profileData.displayName
+          await withTimeout(
+            userRef.update({
+              redeemedInviteCode: incomingInvite,
+              referredBy: inv.inviterId,
+              updatedAt: now,
+            }),
+            5000,
+            'Apply invite'
+          );
+          await withTimeout(inviteRef.update({ usesCount: FieldValue.increment(1) }), 5000, 'Increment invite');
+          await withTimeout(
+            db.collection('users').doc(inv.inviterId).update({
+              referralCount: FieldValue.increment(1),
+              updatedAt: now,
+            }),
+            5000,
+            'Increment referrals'
+          );
+          await withTimeout(grantXpAndBadges(uid, 100, ['invited-challenger']), 5000, 'Grant invitee XP');
+          await withTimeout(grantXpAndBadges(inv.inviterId, 100, ['squad-recruiter']), 5000, 'Grant inviter XP');
+          await withTimeout(
+            createNotification(
+              inv.inviterId,
+              'invite',
+              `${profileData.displayName} joined CloutQuest using your invite link! (+100 XP)`,
+              profileData.displayName
+            ),
+            5000,
+            'Invite notification'
           );
           referralApplied = true;
-          const refreshed = await profileRef.get();
+          const refreshed = await withTimeout(profileRef.get(), 5000, 'Refresh profile');
           profileData = refreshed.data();
           accountData.redeemedInviteCode = incomingInvite;
         }
@@ -341,8 +393,13 @@ app.post('/api/auth/bootstrap', requireAuth, async (req, res) => {
 
     return res.json({ account: accountData, profile: profileData, referralApplied });
   } catch (err) {
-    console.error('Bootstrap error:', err);
-    return res.status(500).json({ error: 'Failed to initialize player profile.' });
+    console.warn('Bootstrap degraded (returning fast fallback):', err.message || err);
+    return res.json({
+      account: accountData,
+      profile: profileData,
+      referralApplied: false,
+      quotaDegraded: true,
+    });
   }
 });
 
@@ -1386,6 +1443,184 @@ app.post('/api/uploads/video/:uploadId/process', requireAuth, async (req, res) =
   } catch (err) {
     console.error('Trigger process error:', err);
     return res.status(500).json({ error: 'Could not start backend video processing.' });
+  }
+});
+
+// Stateless FFmpeg compression for large (49-100 MB) videos -> streams fast-start 720p H.264 MP4 back to client for direct Supabase upload (ZERO Firestore writes!)
+app.post('/api/uploads/video/:uploadId/compress-only', requireAuth, async (req, res) => {
+  const uid = req.user.uid;
+  const uploadId = String(req.params.uploadId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{8,64}$/.test(uploadId)) {
+    return res.status(400).json({ error: 'Invalid upload session ID.' });
+  }
+
+  const session = loadUploadSession(uploadId);
+  if (!session) return res.status(404).json({ error: 'Upload session expired. Tap Replace to retry.' });
+  if (session.uid !== uid) return res.status(403).json({ error: 'Not authorized for this upload.' });
+
+  const uploadedCount = Array.isArray(session.uploadedIndices) ? session.uploadedIndices.length : 0;
+  if (uploadedCount < session.chunkCount) {
+    return res.status(400).json({
+      error: `Upload incomplete (${uploadedCount}/${session.chunkCount} parts). Tap Resume Upload to continue.`,
+    });
+  }
+
+  const uploadDir = getUploadDir(uploadId);
+  const workDir = path.join(os.tmpdir(), `cq-comp-${uploadId}`);
+
+  try {
+    fs.mkdirSync(workDir, { recursive: true });
+    const ext = session.extension === 'mov' ? 'mov' : 'mp4';
+    const inputPath = path.join(workDir, `input.${ext}`);
+    const outputPath = path.join(workDir, 'output_720p.mp4');
+
+    const ws = fs.createWriteStream(inputPath);
+    let assembledBytes = 0;
+    for (let i = 0; i < session.chunkCount; i++) {
+      const partPath = path.join(uploadDir, `chunk_${i}.part`);
+      if (!fs.existsSync(partPath)) {
+        ws.destroy();
+        return res.status(400).json({ error: `Missing part ${i + 1} of ${session.chunkCount}.` });
+      }
+      const buf = fs.readFileSync(partPath);
+      assembledBytes += buf.length;
+      if (!ws.write(buf)) {
+        await new Promise((r) => ws.once('drain', r));
+      }
+      fs.rmSync(partPath, { force: true });
+    }
+    await new Promise((resolve, reject) => {
+      ws.end();
+      ws.on('finish', resolve);
+      ws.on('error', reject);
+    });
+
+    const probe = await probeVideoWithFfmpeg(inputPath);
+    if (!probe.videoCodec || !Number.isFinite(probe.durationSec) || probe.durationSec <= 0) {
+      return res.status(400).json({ error: 'Invalid video stream. Please select a valid MP4 or MOV file.' });
+    }
+    if (probe.durationSec < 5) {
+      return res.status(400).json({ error: `Video is ${probe.durationSec.toFixed(1)}s. Minimum length is 5 seconds.` });
+    }
+    if (probe.durationSec > 180.5) {
+      return res.status(400).json({ error: `Video is ${Math.round(probe.durationSec)}s. Maximum length is 3 minutes.` });
+    }
+
+    // Target crisp 720p H.264/AAC MP4 comfortably under 24 MB (well below Supabase 50 MB direct cap)
+    const maxTargetBytes = Math.min(22 * 1024 * 1024, Math.max(4 * 1024 * 1024, assembledBytes * 0.45));
+    const targetTotalKbps = Math.floor((maxTargetBytes * 8) / (Math.max(5, probe.durationSec) * 1000));
+    const videoMaxKbps = Math.min(1800, Math.max(520, targetTotalKbps - 104));
+
+    const enc = await runFfmpeg(
+      [
+        '-y',
+        '-threads',
+        '1',
+        '-i',
+        inputPath,
+        '-t',
+        '180',
+        '-vf',
+        "scale='min(720,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-profile:v',
+        'main',
+        '-level',
+        '3.1',
+        '-pix_fmt',
+        'yuv420p',
+        '-g',
+        '48',
+        '-keyint_min',
+        '48',
+        '-sc_threshold',
+        '0',
+        '-crf',
+        '25',
+        '-maxrate',
+        `${videoMaxKbps}k`,
+        '-bufsize',
+        `${videoMaxKbps * 2}k`,
+        '-c:a',
+        'aac',
+        '-b:a',
+        '96k',
+        '-ac',
+        '2',
+        '-ar',
+        '44100',
+        '-movflags',
+        '+faststart',
+        outputPath,
+      ],
+      { timeoutMs: 210_000 }
+    );
+
+    fs.rmSync(inputPath, { force: true });
+
+    if (enc.code !== 0 || !fs.existsSync(outputPath) || fs.statSync(outputPath).size < 4000) {
+      return res.status(422).json({ error: 'Video compression failed. Please verify the video file.' });
+    }
+
+    const outSize = fs.statSync(outputPath).size;
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Content-Length', String(outSize));
+    res.setHeader('X-Video-Duration', String(Number(probe.durationSec.toFixed(1))));
+    res.setHeader('X-Original-Bytes', String(assembledBytes));
+    res.setHeader('X-Compressed-Bytes', String(outSize));
+
+    await new Promise((resolve, reject) => {
+      const rs = fs.createReadStream(outputPath);
+      rs.on('error', reject);
+      res.on('finish', resolve);
+      res.on('close', resolve);
+      rs.pipe(res);
+    });
+  } catch (err) {
+    console.error('compress-only error:', err);
+    if (!res.headersSent) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Backend video compression failed.' });
+    }
+  } finally {
+    cleanupUploadDir(uploadId);
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+// Best-effort XP & challenge counter credit after a video is published to Supabase (never blocks or fails publish!)
+app.post('/api/video-xp-credit', requireAuth, async (req, res) => {
+  const uid = req.user.uid;
+  const { challengeId = '', teamId = '' } = req.body || {};
+  let xpEarned = 120;
+  try {
+    if (typeof challengeId === 'string' && challengeId.trim()) {
+      const challengeRef = db.collection('challenges').doc(challengeId.trim());
+      const snap = await withTimeout(challengeRef.get(), 4000, 'Read challenge');
+      if (snap.exists) {
+        const c = snap.data();
+        xpEarned = Number(c.xpReward) || 120;
+        await withTimeout(challengeRef.update({ entriesCount: FieldValue.increment(1) }), 4000, 'Bump challenge entries');
+      }
+    }
+    await withTimeout(grantXpAndBadges(uid, xpEarned, ['first-drop'], { entriesCount: 1 }), 4000, 'Grant video XP');
+    if (typeof teamId === 'string' && teamId.trim()) {
+      const tRef = db.collection('teams').doc(teamId.trim());
+      const tSnap = await withTimeout(tRef.get(), 4000, 'Read team');
+      if (tSnap.exists && Array.isArray(tSnap.data()?.memberIds) && tSnap.data().memberIds.includes(uid)) {
+        await withTimeout(
+          tRef.update({ teamXp: FieldValue.increment(xpEarned), submissionsCount: FieldValue.increment(1) }),
+          4000,
+          'Bump team XP'
+        );
+      }
+    }
+    return res.json({ ok: true, xpEarned, deferred: false });
+  } catch (err) {
+    console.warn('video-xp-credit deferred (Firestore quota/timeout):', err.message || err);
+    return res.json({ ok: true, xpEarned, deferred: true });
   }
 });
 
