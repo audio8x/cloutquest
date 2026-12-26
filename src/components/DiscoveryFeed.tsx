@@ -4,7 +4,6 @@ import {
   MessageCircle,
   Share2,
   ShieldCheck,
-  Flag,
   UserPlus,
   UserCheck,
   Sparkles,
@@ -20,6 +19,9 @@ import {
   Camera,
   RotateCcw,
   Gauge,
+  Bookmark,
+  Search,
+  Users,
 } from 'lucide-react';
 import {
   AdPlacement,
@@ -39,6 +41,7 @@ import {
   setQualityMode,
   VideoQualityMode,
 } from '../utils/videoFeedCache';
+import { PostActionMenu } from './PostMenuModals';
 
 interface VerticalVideoPlayerProps {
   submission: Submission;
@@ -433,18 +436,26 @@ const VerticalVideoPlayer: React.FC<VerticalVideoPlayerProps> = ({
 
 interface DiscoveryFeedProps {
   submissions: Submission[];
+  profiles: PublicProfile[];
   commentsBySubmission: Record<string, CommentItem[]>;
   likedIds: Set<string>;
+  bookmarkedIds: Set<string>;
   votedSubmissionIds: Set<string>;
   followingIds: Set<string>;
   ads: AdPlacement[];
   currentUserId?: string;
   currentProfile?: PublicProfile | null;
+  isAdmin?: boolean;
   onLike: (submissionId: string) => Promise<void>;
+  onToggleBookmark: (submission: Submission) => Promise<void>;
   onVote: (submissionId: string, dwellMs: number) => Promise<void>;
   onComment: (submissionId: string, body: string) => Promise<void>;
   onShare: (submission: Submission) => Promise<void>;
   onFollow: (targetUid: string) => Promise<void>;
+  onEditCaption: (submission: Submission) => void;
+  onDeletePost: (submission: Submission) => void;
+  onSelectProfile: (uid: string) => void;
+  onOpenUserSearch: () => void;
   onReport: (targetType: 'submission' | 'comment', targetId: string, targetAuthorId: string) => void;
   onOpenSubmitModal: (mode?: 'video' | 'photo') => void;
   onAdClick: (ad: AdPlacement) => void;
@@ -452,23 +463,32 @@ interface DiscoveryFeedProps {
 
 export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
   submissions,
+  profiles,
   commentsBySubmission,
   likedIds,
+  bookmarkedIds,
   votedSubmissionIds,
   followingIds,
   ads,
   currentUserId,
+  isAdmin = false,
   onLike,
+  onToggleBookmark,
   onVote,
   onComment,
   onShare,
   onFollow,
+  onEditCaption,
+  onDeletePost,
+  onSelectProfile,
+  onOpenUserSearch,
   onReport,
   onOpenSubmitModal,
   onAdClick,
 }) => {
+  const [feedScope, setFeedScope] = useState<'for_you' | 'following'>('for_you');
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
-  const [mediaFilter, setMediaFilter] = useState<'all' | 'video' | 'photo'>('all');
+  const [mediaFilter, setMediaFilter] = useState<'all' | 'video' | 'photo' | 'saved'>('all');
   const [globalMuted, setGlobalMuted] = useState<boolean>(true);
   const [qualityMode, setLocalQualityMode] = useState<VideoQualityMode>('auto');
   const [activeIndex, setActiveIndex] = useState<number>(0);
@@ -481,23 +501,76 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const cardRefs = useRef<Map<number, HTMLElement>>(new Map());
 
-  const filtered = useMemo(
-    () =>
-      submissions.filter((s) => {
-        if (s.status !== 'active') return false;
-        if (selectedCategory !== 'All' && s.category !== selectedCategory) return false;
-        if (mediaFilter !== 'all' && s.mediaType !== mediaFilter) return false;
-        return true;
-      }),
-    [submissions, selectedCategory, mediaFilter]
-  );
+  const handleToUid = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of profiles) {
+      if (p.handle) map.set(p.handle.toLowerCase(), p.uid);
+    }
+    return map;
+  }, [profiles]);
+
+  const renderWithMentions = (text: string) => {
+    const parts = text.split(/(@[a-zA-Z0-9_]{3,24})/g);
+    return parts.map((part, i) => {
+      if (part.startsWith('@')) {
+        const uid = handleToUid.get(part.slice(1).toLowerCase());
+        if (uid) {
+          return (
+            <button
+              key={i}
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectProfile(uid);
+              }}
+              style={{ color: 'var(--blue-400)', fontWeight: 700, display: 'inline' }}
+            >
+              {part}
+            </button>
+          );
+        }
+      }
+      return <React.Fragment key={i}>{part}</React.Fragment>;
+    });
+  };
+
+  const filtered = useMemo(() => {
+    const list = submissions.filter((s) => {
+      if (s.status !== 'active') return false;
+      if (feedScope === 'following' && !followingIds.has(s.authorId)) return false;
+      if (selectedCategory !== 'All' && s.category !== selectedCategory) return false;
+      if (mediaFilter === 'saved' && !bookmarkedIds.has(s.id)) return false;
+      if ((mediaFilter === 'video' || mediaFilter === 'photo') && s.mediaType !== mediaFilter) return false;
+      return true;
+    });
+
+    if (feedScope === 'for_you') {
+      // Fresh + engagement discovery blend while keeping brand-new drops right at the top
+      return [...list].sort((a, b) => {
+        const ageA = Date.now() - new Date(a.createdAt || 0).getTime();
+        const ageB = Date.now() - new Date(b.createdAt || 0).getTime();
+        // Keep posts from the last 12 hours strictly newest-first so uploads appear immediately at #1
+        const freshA = ageA < 12 * 3600 * 1000;
+        const freshB = ageB < 12 * 3600 * 1000;
+        if (freshA || freshB) {
+          return (b.createdAt || '').localeCompare(a.createdAt || '');
+        }
+        const scoreA = (a.likeCount || 0) * 2 + (a.voteCount || 0) * 3 + (a.commentCount || 0) * 2;
+        const scoreB = (b.likeCount || 0) * 2 + (b.voteCount || 0) * 3 + (b.commentCount || 0) * 2;
+        if (scoreB !== scoreA) return scoreB - scoreA;
+        return (b.createdAt || '').localeCompare(a.createdAt || '');
+      });
+    }
+
+    return list;
+  }, [submissions, feedScope, followingIds, selectedCategory, mediaFilter, bookmarkedIds]);
 
   useEffect(() => {
     mountTimeRef.current = Date.now();
     setActiveIndex(0);
     setActiveVideoReady(false);
     scrollerRef.current?.scrollTo({ top: 0 });
-  }, [selectedCategory, mediaFilter]);
+  }, [feedScope, selectedCategory, mediaFilter]);
 
   // Single IntersectionObserver on the feed tracks which reel card is currently visible
   useEffect(() => {
@@ -531,7 +604,7 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
     return () => observer.disconnect();
   }, [filtered]);
 
-  // Preload the next 2 videos ONLY after currently visible video starts (or 350ms fallback) so active playback always has priority!
+  // Preload the next 2 videos ONLY after currently visible video starts (or 380ms fallback)
   useEffect(() => {
     if (filtered.length <= 1) return;
     const currentItem = filtered[activeIndex];
@@ -580,10 +653,13 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
         <div>
           <h1 className="cq-h1">Discovery Feed</h1>
           <p className="cq-subtitle">
-            Vertical video &amp; photo arena. Swipe freestyle rap, dance, comedy, and creative challenge drops, then cast verified votes.
+            Swipe short videos &amp; photos from creators you follow or explore new talent in For You.
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button id="feed-search-creators-btn" className="btn-ghost" onClick={onOpenUserSearch}>
+            <Search size={15} /> Find Creators
+          </button>
           <button id="feed-drop-video-btn" className="btn-gold" onClick={() => onOpenSubmitModal('video')}>
             <Film size={16} /> Upload Video
           </button>
@@ -593,17 +669,47 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
         </div>
       </div>
 
-      {/* Media Type Switcher */}
-      <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
-        <button className={`cq-chip ${mediaFilter === 'all' ? 'active' : ''}`} onClick={() => setMediaFilter('all')}>
-          All Drops
-        </button>
-        <button className={`cq-chip ${mediaFilter === 'video' ? 'active' : ''}`} onClick={() => setMediaFilter('video')}>
-          Short Videos
-        </button>
-        <button className={`cq-chip ${mediaFilter === 'photo' ? 'active' : ''}`} onClick={() => setMediaFilter('photo')}>
-          Photo Challenges
-        </button>
+      {/* For You / Following Primary Feed Switcher */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 14 }}>
+        <div className="cq-feed-tabs" role="tablist" aria-label="Feed Scope">
+          <button
+            id="feed-tab-foryou"
+            type="button"
+            role="tab"
+            aria-selected={feedScope === 'for_you'}
+            className={`cq-feed-tab ${feedScope === 'for_you' ? 'active' : ''}`}
+            onClick={() => setFeedScope('for_you')}
+          >
+            <Sparkles size={15} /> For You
+          </button>
+          <button
+            id="feed-tab-following"
+            type="button"
+            role="tab"
+            aria-selected={feedScope === 'following'}
+            className={`cq-feed-tab ${feedScope === 'following' ? 'active' : ''}`}
+            onClick={() => setFeedScope('following')}
+          >
+            <Users size={15} /> Following ({followingIds.size})
+          </button>
+        </div>
+
+        {/* Media Type & Bookmarks Switcher */}
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button className={`cq-chip ${mediaFilter === 'all' ? 'active' : ''}`} onClick={() => setMediaFilter('all')}>
+            All Drops
+          </button>
+          <button className={`cq-chip ${mediaFilter === 'video' ? 'active' : ''}`} onClick={() => setMediaFilter('video')}>
+            Short Videos
+          </button>
+          <button className={`cq-chip ${mediaFilter === 'photo' ? 'active' : ''}`} onClick={() => setMediaFilter('photo')}>
+            Photos
+          </button>
+          <button className={`cq-chip ${mediaFilter === 'saved' ? 'active' : ''}`} onClick={() => setMediaFilter('saved')}>
+            <Bookmark size={12} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+            Saved ({bookmarkedIds.size})
+          </button>
+        </div>
       </div>
 
       <div className="cq-chip-row" role="tablist" aria-label="Filter by category">
@@ -628,31 +734,70 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
         <div>
           {filtered.length === 0 ? (
             <div className="cq-empty">
-              <Sparkles size={34} color="#00e5ff" />
-              <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.3rem' }}>
-                {selectedCategory === 'All'
-                  ? 'The Arena Awaits Its First Drop'
-                  : `No entries in ${selectedCategory} yet`}
-              </h2>
-              <p style={{ color: 'var(--text-secondary)', maxWidth: 390, fontSize: '0.9rem' }}>
-                Record a 5s–3m freestyle rap, dance, or comedy video right from your phone camera—or drop a photo entry to claim your First Drop badge.
-              </p>
-              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
-                <button className="btn-gold" onClick={() => onOpenSubmitModal('video')}>
-                  <Film size={16} /> Record / Upload Video
-                </button>
-                <button className="btn-glow" onClick={() => onOpenSubmitModal('photo')}>
-                  <Flame size={16} /> Upload Photo
-                </button>
-              </div>
+              {feedScope === 'following' ? (
+                <>
+                  <Users size={34} color="#a855f7" />
+                  <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.3rem' }}>
+                    {followingIds.size === 0
+                      ? 'Your Following Feed Is Empty'
+                      : 'No Posts From Followed Creators Here'}
+                  </h2>
+                  <p style={{ color: 'var(--text-secondary)', maxWidth: 390, fontSize: '0.9rem' }}>
+                    {followingIds.size === 0
+                      ? 'Search for creators or explore the For You tab and tap Follow to build your personal Following feed.'
+                      : 'The creators you follow have not posted in this filter yet. Switch back to For You or follow more creators!'}
+                  </p>
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
+                    <button className="btn-glow" onClick={onOpenUserSearch}>
+                      <Search size={15} /> Find Creators
+                    </button>
+                    <button className="btn-ghost" onClick={() => setFeedScope('for_you')}>
+                      <Sparkles size={15} /> Switch to For You
+                    </button>
+                  </div>
+                </>
+              ) : mediaFilter === 'saved' ? (
+                <>
+                  <Bookmark size={34} color="#f5c542" />
+                  <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.3rem' }}>No Saved Bookmarks Yet</h2>
+                  <p style={{ color: 'var(--text-secondary)', maxWidth: 390, fontSize: '0.9rem' }}>
+                    Tap the Bookmark icon on any video or photo to save your favorite drops for instant replay.
+                  </p>
+                  <button className="btn-glow" onClick={() => setMediaFilter('all')}>
+                    Browse All Drops
+                  </button>
+                </>
+              ) : (
+                <>
+                  <Sparkles size={34} color="#00e5ff" />
+                  <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.3rem' }}>
+                    {selectedCategory === 'All'
+                      ? 'The Arena Awaits Its First Drop'
+                      : `No entries in ${selectedCategory} yet`}
+                  </h2>
+                  <p style={{ color: 'var(--text-secondary)', maxWidth: 390, fontSize: '0.9rem' }}>
+                    Record a 5s–3m freestyle rap, dance, or comedy video right from your phone camera—or drop a photo entry to claim your First Drop badge.
+                  </p>
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
+                    <button className="btn-gold" onClick={() => onOpenSubmitModal('video')}>
+                      <Film size={16} /> Record / Upload Video
+                    </button>
+                    <button className="btn-glow" onClick={() => onOpenSubmitModal('photo')}>
+                      <Flame size={16} /> Upload Photo
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           ) : (
             <div ref={scrollerRef} className="cq-vertical-scroller">
               {filtered.map((sub, idx) => {
                 const isLiked = likedIds.has(sub.id);
+                const isBookmarked = bookmarkedIds.has(sub.id);
                 const isVoted = votedSubmissionIds.has(sub.id);
                 const isFollowing = followingIds.has(sub.authorId);
                 const isOwn = currentUserId === sub.authorId;
+                const canManage = isOwn || isAdmin;
                 const isVideo = sub.mediaType === 'video' && Boolean(sub.videoUrl);
                 const isActive = idx === activeIndex;
                 // Only mount live <video> elements for active, previous 1, and next 2 cards!
@@ -690,11 +835,30 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
                     )}
                     <div className="cq-reel-gradient" />
 
-                    <div className="cq-reel-top" style={{ zIndex: 4 }}>
-                      <span className="cq-pill purple">{sub.category}</span>
-                      <span className="cq-pill blue">{sub.challengeTitle}</span>
+                    {/* Top Pills + Three-Dot Menu on Every Uploaded Picture & Video */}
+                    <div className="cq-reel-top" style={{ zIndex: 12 }}>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', minWidth: 0 }}>
+                        <span className="cq-pill purple">{sub.category}</span>
+                        <span
+                          className="cq-pill blue"
+                          style={{ maxWidth: 190, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                        >
+                          {sub.challengeTitle}
+                        </span>
+                      </div>
+                      <PostActionMenu
+                        submission={sub}
+                        canManage={canManage}
+                        isBookmarked={isBookmarked}
+                        onEditCaption={onEditCaption}
+                        onDeletePost={onDeletePost}
+                        onShare={onShare}
+                        onToggleBookmark={onToggleBookmark}
+                        onReport={(s) => onReport('submission', s.id, s.authorId)}
+                      />
                     </div>
 
+                    {/* Right Vertical Action Rail (Likes, Votes, Comments, Bookmark, Share) */}
                     <div className="cq-reel-rail" style={{ zIndex: 5 }}>
                       <button
                         className={`cq-rail-btn ${isLiked ? 'active-like' : ''}`}
@@ -747,6 +911,25 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
                       </button>
 
                       <button
+                        className={`cq-rail-btn ${isBookmarked ? 'active-bookmark' : ''}`}
+                        aria-label={isBookmarked ? 'Remove bookmark' : 'Save bookmark'}
+                        disabled={busyKey === `bm-${sub.id}`}
+                        onClick={async () => {
+                          setBusyKey(`bm-${sub.id}`);
+                          try {
+                            await onToggleBookmark(sub);
+                          } finally {
+                            setBusyKey(null);
+                          }
+                        }}
+                      >
+                        <span className="cq-rail-circle">
+                          <Bookmark size={19} fill={isBookmarked ? '#f5c542' : 'none'} />
+                        </span>
+                        <span>{isBookmarked ? 'Saved' : 'Save'}</span>
+                      </button>
+
+                      <button
                         className="cq-rail-btn"
                         aria-label="Share entry"
                         onClick={() => onShare(sub)}
@@ -756,41 +939,49 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
                         </span>
                         <span>{sub.shareCount || 0}</span>
                       </button>
-
-                      <button
-                        className="cq-rail-btn"
-                        aria-label="Report content"
-                        onClick={() => onReport('submission', sub.id, sub.authorId)}
-                      >
-                        <span className="cq-rail-circle">
-                          <Flag size={17} />
-                        </span>
-                      </button>
                     </div>
 
+                    {/* Bottom Creator Profile Row (Clickable Avatar & Handle + Instant Follow/Unfollow) */}
                     <div className="cq-reel-bottom" style={{ zIndex: 4 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                        {sub.authorAvatar ? (
-                          <img src={sub.authorAvatar} alt={sub.authorName} className="cq-avatar" />
-                        ) : (
-                          <div className="cq-avatar">{(sub.authorName || 'C')[0].toUpperCase()}</div>
-                        )}
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontWeight: 800, fontSize: '0.96rem' }}>{sub.authorName}</div>
-                          <div style={{ fontSize: '0.78rem', color: 'var(--blue-400)' }}>@{sub.authorHandle}</div>
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onSelectProfile(sub.authorId)}
+                          style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, textAlign: 'left' }}
+                        >
+                          {sub.authorAvatar ? (
+                            <img src={sub.authorAvatar} alt={sub.authorName} className="cq-avatar" />
+                          ) : (
+                            <div className="cq-avatar">{(sub.authorName || 'C')[0].toUpperCase()}</div>
+                          )}
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 800, fontSize: '0.96rem', color: '#fff' }}>{sub.authorName}</div>
+                            <div style={{ fontSize: '0.78rem', color: 'var(--blue-400)' }}>@{sub.authorHandle}</div>
+                          </div>
+                        </button>
                         {!isOwn && (
                           <button
-                            className="btn-ghost"
-                            style={{ padding: '5px 10px', fontSize: '0.76rem', marginLeft: 'auto' }}
-                            onClick={() => onFollow(sub.authorId)}
+                            type="button"
+                            className={isFollowing ? 'btn-ghost' : 'btn-glow'}
+                            style={{ padding: '5px 11px', fontSize: '0.76rem', marginLeft: 'auto', flexShrink: 0 }}
+                            disabled={busyKey === `follow-${sub.authorId}`}
+                            onClick={async () => {
+                              setBusyKey(`follow-${sub.authorId}`);
+                              try {
+                                await onFollow(sub.authorId);
+                              } finally {
+                                setBusyKey(null);
+                              }
+                            }}
                           >
                             {isFollowing ? <UserCheck size={14} /> : <UserPlus size={14} />}
                             {isFollowing ? 'Following' : 'Follow'}
                           </button>
                         )}
                       </div>
-                      <p style={{ fontSize: '0.9rem', lineHeight: 1.45, color: '#eef2ff' }}>{sub.caption}</p>
+                      <p style={{ fontSize: '0.9rem', lineHeight: 1.45, color: '#eef2ff' }}>
+                        {renderWithMentions(sub.caption)}
+                      </p>
                       <div style={{ display: 'flex', gap: 10, fontSize: '0.74rem', color: 'var(--text-secondary)', alignItems: 'center' }}>
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                           {isVideo ? <Film size={12} color="#f5c542" /> : <Camera size={12} color="#00e5ff" />}
@@ -864,7 +1055,9 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
                 <h3 style={{ fontFamily: 'var(--font-display)', fontSize: '1.15rem' }}>
                   Comments on @{activeCommentSub.authorHandle}&apos;s drop
                 </h3>
-                <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>{activeCommentSub.challengeTitle}</p>
+                <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                  {activeCommentSub.challengeTitle} • Tag creators with @handle
+                </p>
               </div>
               <button className="btn-ghost" onClick={() => setActiveCommentSub(null)} aria-label="Close comments">
                 <X size={16} />
@@ -888,9 +1081,17 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
                     }}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                      <span style={{ fontWeight: 700, fontSize: '0.84rem' }}>
-                        {c.authorName} <span style={{ color: 'var(--blue-400)', fontWeight: 500 }}>@{c.authorHandle}</span>
-                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveCommentSub(null);
+                          onSelectProfile(c.authorId);
+                        }}
+                        style={{ fontWeight: 700, fontSize: '0.84rem', textAlign: 'left' }}
+                      >
+                        {c.authorName}{' '}
+                        <span style={{ color: 'var(--blue-400)', fontWeight: 500 }}>@{c.authorHandle}</span>
+                      </button>
                       <button
                         style={{ color: 'var(--text-muted)', fontSize: '0.72rem' }}
                         onClick={() => onReport('comment', c.id, c.authorId)}
@@ -898,7 +1099,7 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
                         Report
                       </button>
                     </div>
-                    <p style={{ fontSize: '0.86rem', color: 'var(--text-primary)' }}>{c.body}</p>
+                    <p style={{ fontSize: '0.86rem', color: 'var(--text-primary)' }}>{renderWithMentions(c.body)}</p>
                   </div>
                 ))
               )}
@@ -907,7 +1108,7 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
             <form onSubmit={handleSendComment} style={{ display: 'flex', gap: 8 }}>
               <input
                 className="cq-input"
-                placeholder="Write a hype comment..."
+                placeholder="Write a hype comment or @mention..."
                 maxLength={300}
                 value={commentText}
                 onChange={(e) => setCommentText(e.target.value)}

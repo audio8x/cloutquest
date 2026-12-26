@@ -1,5 +1,5 @@
 import { auth } from './firebase';
-import { CommentItem, Submission } from './types';
+import { CommentItem, FollowEdge, NotificationItem, PublicProfile, Submission } from './types';
 
 // Public, non-secret Supabase client configuration for CloutQuest
 export const SUPABASE_URL = 'https://vnclthqfcecbvexfglye.supabase.co';
@@ -23,6 +23,14 @@ export async function getSupabaseAuthHeaders(requireAuth = false): Promise<Recor
 export function getPublicStorageUrl(objectPath: string): string {
   const clean = objectPath.replace(/^\/+/, '');
   return `${SUPABASE_URL}/storage/v1/object/public/${VIDEO_BUCKET}/${clean}`;
+}
+
+export function extractStoragePathFromUrl(url?: string): string {
+  if (!url) return '';
+  const marker = `/storage/v1/object/public/${VIDEO_BUCKET}/`;
+  const idx = url.indexOf(marker);
+  if (idx === -1) return '';
+  return decodeURIComponent(url.slice(idx + marker.length).split('?')[0]);
 }
 
 interface VideoEntryRow {
@@ -51,6 +59,41 @@ interface VideoEntryRow {
   created_at: string;
 }
 
+interface UserProfileRow {
+  uid: string;
+  display_name: string;
+  handle: string;
+  bio: string;
+  favorite_category: string;
+  avatar_url: string;
+  banner_theme: PublicProfile['bannerTheme'];
+  xp: number;
+  weekly_xp: number;
+  level: number;
+  rank_title: string;
+  streak_count: number;
+  longest_streak: number;
+  badges: string[];
+  battle_wins: number;
+  battle_losses: number;
+  is_admin: boolean;
+  updated_at: string;
+}
+
+interface NotificationRow {
+  id: string;
+  user_id: string;
+  actor_id: string;
+  actor_name: string;
+  actor_handle: string;
+  actor_avatar: string;
+  type: string;
+  message: string;
+  target_id: string;
+  read: boolean;
+  created_at: string;
+}
+
 function rowToSubmission(r: VideoEntryRow): Submission {
   return {
     id: r.id,
@@ -64,6 +107,7 @@ function rowToSubmission(r: VideoEntryRow): Submission {
     caption: r.caption,
     mediaType: 'video',
     videoUrl: r.video_url,
+    storagePath: r.storage_path || extractStoragePathFromUrl(r.video_url),
     posterDataUrl: r.poster_url || '',
     videoDurationSec: Number(r.duration_sec) || 0,
     videoMimeType: r.mime_type || 'video/mp4',
@@ -75,6 +119,52 @@ function rowToSubmission(r: VideoEntryRow): Submission {
     commentCount: Number(r.comment_count) || 0,
     shareCount: Number(r.share_count) || 0,
     status: r.status,
+    createdAt: r.created_at,
+  };
+}
+
+function rowToProfile(r: UserProfileRow): PublicProfile {
+  return {
+    uid: r.uid,
+    displayName: r.display_name,
+    handle: r.handle,
+    bio: r.bio || '',
+    favoriteCategory: r.favorite_category || 'Creativity',
+    avatarUrl: r.avatar_url || '',
+    bannerTheme: r.banner_theme || 'obsidian-purple',
+    xp: Number(r.xp) || 100,
+    weeklyXp: Number(r.weekly_xp) || 100,
+    level: Number(r.level) || 1,
+    rankTitle: r.rank_title || 'Rookie Contender',
+    streakCount: Number(r.streak_count) || 0,
+    longestStreak: Number(r.longest_streak) || 0,
+    badges: Array.isArray(r.badges) ? r.badges : ['founder-member'],
+    followersCount: 0,
+    followingCount: 0,
+    entriesCount: 0,
+    votesCastCount: 0,
+    votesReceivedCount: 0,
+    likesReceivedCount: 0,
+    battleWins: Number(r.battle_wins) || 0,
+    battleLosses: Number(r.battle_losses) || 0,
+    isAdmin: Boolean(r.is_admin),
+    updatedAt: r.updated_at,
+  };
+}
+
+function rowToNotification(r: NotificationRow): NotificationItem {
+  return {
+    id: r.id,
+    userId: r.user_id,
+    actorId: r.actor_id,
+    actorName: r.actor_name,
+    actorHandle: r.actor_handle || '',
+    actorAvatar: r.actor_avatar || '',
+    type: r.type,
+    message: r.message,
+    targetId: r.target_id || '',
+    read: Boolean(r.read),
+    source: 'supabase',
     createdAt: r.created_at,
   };
 }
@@ -112,9 +202,11 @@ async function sbJson<T>(path: string, init: RequestInit = {}, requireAuth = fal
   }
 }
 
+// ================== VIDEOS & STORAGE ==================
+
 export async function fetchSupabaseVideoEntries(): Promise<Submission[]> {
   const rows = await sbJson<VideoEntryRow[]>(
-    '/rest/v1/video_entries?status=eq.active&order=created_at.desc&limit=100'
+    '/rest/v1/video_entries?status=eq.active&order=created_at.desc&limit=150'
   );
   return Array.isArray(rows) ? rows.map(rowToSubmission) : [];
 }
@@ -130,7 +222,7 @@ export async function fetchSupabaseVideoComments(): Promise<CommentItem[]> {
       body: string;
       created_at: string;
     }[]
-  >('/rest/v1/video_comments?order=created_at.asc&limit=300');
+  >('/rest/v1/video_comments?order=created_at.asc&limit=400');
   if (!Array.isArray(rows)) return [];
   return rows.map((c) => ({
     id: c.id,
@@ -146,16 +238,19 @@ export async function fetchSupabaseVideoComments(): Promise<CommentItem[]> {
 export async function fetchMySupabaseEngagements(): Promise<{
   likedIds: string[];
   votedIds: string[];
+  bookmarkedIds: string[];
 }> {
-  if (!auth.currentUser) return { likedIds: [], votedIds: [] };
+  if (!auth.currentUser) return { likedIds: [], votedIds: [], bookmarkedIds: [] };
   const uid = encodeURIComponent(auth.currentUser.uid);
-  const [likes, votes] = await Promise.all([
+  const [likes, votes, bookmarks] = await Promise.all([
     sbJson<{ entry_id: string }[]>(`/rest/v1/video_likes?user_id=eq.${uid}&select=entry_id`, {}, true).catch(() => []),
     sbJson<{ entry_id: string }[]>(`/rest/v1/video_votes?voter_id=eq.${uid}&select=entry_id`, {}, true).catch(() => []),
+    sbJson<{ post_id: string }[]>(`/rest/v1/post_bookmarks?user_id=eq.${uid}&select=post_id`, {}, true).catch(() => []),
   ]);
   return {
     likedIds: Array.isArray(likes) ? likes.map((l) => l.entry_id) : [],
     votedIds: Array.isArray(votes) ? votes.map((v) => v.entry_id) : [],
+    bookmarkedIds: Array.isArray(bookmarks) ? bookmarks.map((b) => b.post_id) : [],
   };
 }
 
@@ -217,6 +312,48 @@ export async function insertSupabaseVideoEntry(payload: {
     throw new Error('Video saved but database did not return the published entry.');
   }
   return rowToSubmission(rows[0]);
+}
+
+export async function updateSupabaseVideoCaption(entryId: string, caption: string): Promise<string> {
+  const clean = caption.trim();
+  if (clean.length < 2 || clean.length > 280) {
+    throw new Error('Caption must be between 2 and 280 characters.');
+  }
+  return sbJson<string>(
+    '/rest/v1/rpc/update_video_caption',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ p_entry_id: entryId, p_caption: clean }),
+    },
+    true
+  );
+}
+
+/**
+ * Permanently deletes a Supabase video from Storage (video + poster) AND from PostgreSQL (video_entries).
+ */
+export async function deleteSupabaseVideoEntry(sub: Submission): Promise<void> {
+  if (!auth.currentUser) throw new Error('Please sign in with Google.');
+
+  // 1. Delete database record first so RLS verifies ownership before storage deletion
+  await sbJson(
+    `/rest/v1/video_entries?id=eq.${encodeURIComponent(sub.id)}`,
+    { method: 'DELETE' },
+    true
+  );
+
+  // 2. Permanently remove video object and poster thumbnail from Supabase Storage bucket
+  const videoPath = sub.storagePath || extractStoragePathFromUrl(sub.videoUrl);
+  const posterPath = extractStoragePathFromUrl(sub.posterDataUrl);
+  const deletes: Promise<void>[] = [];
+  if (videoPath) deletes.push(deleteSupabaseStorageObject(videoPath));
+  if (posterPath) deletes.push(deleteSupabaseStorageObject(posterPath));
+  // Also attempt cleanup of standard poster path pattern
+  if (sub.authorId && sub.id && !posterPath) {
+    deletes.push(deleteSupabaseStorageObject(`${sub.authorId}/${sub.id}_poster.jpg`));
+  }
+  await Promise.allSettled(deletes);
 }
 
 export async function toggleSupabaseVideoLike(entryId: string, currentlyLiked: boolean): Promise<boolean> {
@@ -343,4 +480,162 @@ export async function uploadPosterToSupabase(objectPath: string, jpegBlob: Blob)
   });
   if (!res.ok) return '';
   return getPublicStorageUrl(objectPath);
+}
+
+// ================== SOCIAL PROFILES, FOLLOWS, BOOKMARKS & NOTIFICATIONS ==================
+
+export async function fetchSupabaseProfiles(): Promise<PublicProfile[]> {
+  const rows = await sbJson<UserProfileRow[]>('/rest/v1/user_profiles?order=xp.desc&limit=500');
+  return Array.isArray(rows) ? rows.map(rowToProfile) : [];
+}
+
+export async function upsertSupabaseProfile(profile: Partial<PublicProfile> & { uid: string }): Promise<void> {
+  if (!auth.currentUser || auth.currentUser.uid !== profile.uid) return;
+  await sbJson(
+    '/rest/v1/user_profiles?on_conflict=uid',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates',
+      },
+      body: JSON.stringify({
+        uid: profile.uid,
+        display_name: (profile.displayName || 'Creator').slice(0, 60),
+        handle: (profile.handle || `player_${profile.uid.slice(0, 6).toLowerCase()}`).slice(0, 24),
+        bio: (profile.bio || 'Ready to dominate CloutQuest challenges.').slice(0, 240),
+        favorite_category: profile.favoriteCategory || 'Creativity',
+        avatar_url: profile.avatarUrl || '',
+        banner_theme: profile.bannerTheme || 'obsidian-purple',
+        xp: Math.max(0, Number(profile.xp) || 100),
+        weekly_xp: Math.max(0, Number(profile.weeklyXp) || 100),
+        level: Math.max(1, Number(profile.level) || 1),
+        rank_title: profile.rankTitle || 'Rookie Contender',
+        streak_count: Math.max(0, Number(profile.streakCount) || 0),
+        longest_streak: Math.max(0, Number(profile.longestStreak) || 0),
+        badges: Array.isArray(profile.badges) ? profile.badges : ['founder-member'],
+        battle_wins: Math.max(0, Number(profile.battleWins) || 0),
+        battle_losses: Math.max(0, Number(profile.battleLosses) || 0),
+        is_admin: Boolean(profile.isAdmin),
+        updated_at: new Date().toISOString(),
+      }),
+    },
+    true
+  );
+}
+
+export async function fetchSupabaseFollows(): Promise<FollowEdge[]> {
+  const rows = await sbJson<
+    { follower_id: string; following_id: string; created_at: string }[]
+  >('/rest/v1/user_follows?select=follower_id,following_id,created_at&limit=5000');
+  if (!Array.isArray(rows)) return [];
+  return rows.map((r) => ({
+    followerId: r.follower_id,
+    followingId: r.following_id,
+    createdAt: r.created_at,
+  }));
+}
+
+export async function toggleSupabaseFollow(targetUid: string, currentlyFollowing: boolean): Promise<boolean> {
+  if (!auth.currentUser) throw new Error('Please sign in with Google.');
+  const uid = auth.currentUser.uid;
+  if (uid === targetUid) throw new Error('You cannot follow yourself.');
+  if (currentlyFollowing) {
+    await sbJson(
+      `/rest/v1/user_follows?follower_id=eq.${encodeURIComponent(uid)}&following_id=eq.${encodeURIComponent(targetUid)}`,
+      { method: 'DELETE' },
+      true
+    );
+    return false;
+  }
+  await sbJson(
+    '/rest/v1/user_follows',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Prefer: 'resolution=ignore-duplicates' },
+      body: JSON.stringify({ follower_id: uid, following_id: targetUid }),
+    },
+    true
+  );
+  return true;
+}
+
+export async function toggleSupabaseBookmark(postId: string, currentlyBookmarked: boolean): Promise<boolean> {
+  if (!auth.currentUser) throw new Error('Please sign in with Google.');
+  const uid = auth.currentUser.uid;
+  if (currentlyBookmarked) {
+    await sbJson(
+      `/rest/v1/post_bookmarks?user_id=eq.${encodeURIComponent(uid)}&post_id=eq.${encodeURIComponent(postId)}`,
+      { method: 'DELETE' },
+      true
+    );
+    return false;
+  }
+  await sbJson(
+    '/rest/v1/post_bookmarks',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Prefer: 'resolution=ignore-duplicates' },
+      body: JSON.stringify({ user_id: uid, post_id: postId }),
+    },
+    true
+  );
+  return true;
+}
+
+export async function fetchMySupabaseNotifications(): Promise<NotificationItem[]> {
+  if (!auth.currentUser) return [];
+  const uid = encodeURIComponent(auth.currentUser.uid);
+  const rows = await sbJson<NotificationRow[]>(
+    `/rest/v1/user_notifications?user_id=eq.${uid}&order=created_at.desc&limit=80`,
+    {},
+    true
+  );
+  return Array.isArray(rows) ? rows.map(rowToNotification) : [];
+}
+
+export async function createSupabaseNotification(payload: {
+  userId: string;
+  type: 'follow' | 'like' | 'comment' | 'mention' | 'game_invite' | 'vote' | 'battle' | 'team';
+  message: string;
+  actorName: string;
+  actorHandle?: string;
+  actorAvatar?: string;
+  targetId?: string;
+}): Promise<void> {
+  if (!auth.currentUser) return;
+  if (!payload.userId || payload.userId === auth.currentUser.uid) return;
+  await sbJson(
+    '/rest/v1/user_notifications',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        user_id: payload.userId,
+        actor_id: auth.currentUser.uid,
+        actor_name: (payload.actorName || 'Creator').slice(0, 60),
+        actor_handle: (payload.actorHandle || '').slice(0, 32),
+        actor_avatar: payload.actorAvatar || '',
+        type: payload.type,
+        message: payload.message.slice(0, 260),
+        target_id: payload.targetId || '',
+        read: false,
+      }),
+    },
+    true
+  ).catch(() => {});
+}
+
+export async function markSupabaseNotificationsRead(): Promise<void> {
+  if (!auth.currentUser) return;
+  const uid = encodeURIComponent(auth.currentUser.uid);
+  await sbJson(
+    `/rest/v1/user_notifications?user_id=eq.${uid}&read=eq.false`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ read: true }),
+    },
+    true
+  ).catch(() => {});
 }

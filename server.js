@@ -675,6 +675,81 @@ app.post('/api/submissions', requireAuth, async (req, res) => {
   }
 });
 
+// 5a-2. Edit Caption on an Existing Firestore Post (Author or Owner Admin)
+app.patch('/api/submissions/:id', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const isAdmin = req.userAccount?.role === 'owner' || req.userAccount?.role === 'admin' || (req.user?.email || '').toLowerCase() === OWNER_EMAIL;
+    const subId = String(req.params.id || '').trim();
+    const cleanCaption = String(req.body?.caption || '').trim();
+    if (cleanCaption.length < 2 || cleanCaption.length > 280) {
+      return res.status(400).json({ error: 'Caption must be 2 to 280 characters.' });
+    }
+    const subRef = db.collection('submissions').doc(subId);
+    const snap = await withTimeout(subRef.get(), 6000, 'Read submission');
+    if (!snap.exists) {
+      return res.status(404).json({ error: 'Post not found.' });
+    }
+    const sub = snap.data();
+    if (sub.authorId !== uid && !isAdmin) {
+      return res.status(403).json({ error: 'You can only edit captions on your own posts.' });
+    }
+    await withTimeout(subRef.update({ caption: cleanCaption, updatedAt: new Date().toISOString() }), 6000, 'Update caption');
+    videoMetaCache.delete(subId);
+    return res.json({ ok: true, id: subId, caption: cleanCaption });
+  } catch (err) {
+    console.error('Edit caption error:', err);
+    const formatted = formatFirestoreError(err, 'Could not update caption.');
+    return res.status(formatted.status).json({ error: formatted.error });
+  }
+});
+
+// 5a-3. Permanently Delete a Firestore Photo or Legacy Video Post (Author or Owner Admin)
+app.delete('/api/submissions/:id', requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const isAdmin = req.userAccount?.role === 'owner' || req.userAccount?.role === 'admin' || (req.user?.email || '').toLowerCase() === OWNER_EMAIL;
+    const subId = String(req.params.id || '').trim();
+    const subRef = db.collection('submissions').doc(subId);
+    const snap = await withTimeout(subRef.get(), 6000, 'Read submission');
+    if (!snap.exists) {
+      return res.json({ ok: true, deleted: true });
+    }
+    const sub = snap.data();
+    if (sub.authorId !== uid && !isAdmin) {
+      return res.status(403).json({ error: 'You can only delete your own posts.' });
+    }
+
+    await withTimeout(subRef.delete(), 6000, 'Delete submission');
+    videoMetaCache.delete(subId);
+
+    // Clean up any legacy Firestore video chunks & hot LRU cache entries
+    if (sub.mediaType === 'video') {
+      const hdCount = Number(sub.videoChunkCount) || 0;
+      const sdCount = Number(sub.videoSdChunkCount) || 0;
+      for (let i = 0; i < hdCount; i++) chunkLruCache.delete(`${subId}_${i}`);
+      for (let i = 0; i < sdCount; i++) chunkLruCache.delete(`${subId}_sd_${i}`);
+      if (hdCount > 0) void deleteChunkDocs('videoChunks', subId, hdCount).catch(() => {});
+      if (sdCount > 0) void deleteChunkDocs('videoChunks', `${subId}_sd`, sdCount).catch(() => {});
+    }
+
+    // Best-effort counter decrement (never blocks deletion)
+    if (sub.challengeId) {
+      void withTimeout(
+        db.collection('challenges').doc(sub.challengeId).update({ entriesCount: FieldValue.increment(-1) }),
+        4000,
+        'Decrement challenge count'
+      ).catch(() => {});
+    }
+
+    return res.json({ ok: true, deleted: true, id: subId });
+  } catch (err) {
+    console.error('Delete submission error:', err);
+    const formatted = formatFirestoreError(err, 'Could not permanently delete post.');
+    return res.status(formatted.status).json({ error: formatted.error });
+  }
+});
+
 // 5b. Resumable Video Uploads (up to 100 MB) + Backend FFmpeg H.264/AAC Conversion + HTTP 206 Streaming
 const UPLOAD_CHUNK_SIZE = 700_000; // 700 KB resumable raw chunks
 const FINAL_CHUNK_SIZE = 750_000; // 750 KB permanent compressed H.264 MP4 chunks

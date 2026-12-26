@@ -18,6 +18,11 @@ import {
   X,
   CheckCheck,
   ExternalLink,
+  Search,
+  Heart,
+  MessageCircle,
+  AtSign,
+  UserPlus,
 } from 'lucide-react';
 import {
   auth,
@@ -29,13 +34,23 @@ import {
 } from './firebase';
 import {
   castSupabaseVideoVote,
+  createSupabaseNotification,
+  deleteSupabaseVideoEntry,
   fetchMySupabaseEngagements,
+  fetchMySupabaseNotifications,
+  fetchSupabaseFollows,
+  fetchSupabaseProfiles,
   fetchSupabaseVideoComments,
   fetchSupabaseVideoEntries,
   incrementSupabaseVideoShare,
+  markSupabaseNotificationsRead,
   postSupabaseVideoComment,
   reportSupabaseVideo,
+  toggleSupabaseBookmark,
+  toggleSupabaseFollow,
   toggleSupabaseVideoLike,
+  updateSupabaseVideoCaption,
+  upsertSupabaseProfile,
 } from './supabase';
 import {
   ActiveTab,
@@ -44,6 +59,7 @@ import {
   Challenge,
   ChallengeCategory,
   CommentItem,
+  FollowEdge,
   NotificationItem,
   PublicProfile,
   Submission,
@@ -61,6 +77,8 @@ import { AnalyticsView } from './components/AnalyticsView';
 import { ProfileView } from './components/ProfileView';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import { SubmitEntryModal } from './components/SubmitEntryModal';
+import { DeleteConfirmModal, EditCaptionModal } from './components/PostMenuModals';
+import { CreatorProfileModal, FollowListModal, UserSearchModal } from './components/SocialModals';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -81,7 +99,8 @@ export default function App() {
   const [account, setAccount] = useState<UserAccount | null>(null);
   const [profile, setProfile] = useState<PublicProfile | null>(null);
 
-  const [profiles, setProfiles] = useState<PublicProfile[]>([]);
+  const [firestoreProfiles, setFirestoreProfiles] = useState<PublicProfile[]>([]);
+  const [supabaseProfiles, setSupabaseProfiles] = useState<PublicProfile[]>([]);
   const [challenges, setChallenges] = useState<Challenge[]>([]);
   const [firestoreSubmissions, setFirestoreSubmissions] = useState<Submission[]>([]);
   const [supabaseVideos, setSupabaseVideos] = useState<Submission[]>([]);
@@ -90,13 +109,16 @@ export default function App() {
   const [battles, setBattles] = useState<Battle[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
   const [ads, setAds] = useState<AdPlacement[]>([]);
-  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [firestoreNotifications, setFirestoreNotifications] = useState<NotificationItem[]>([]);
+  const [supabaseNotifications, setSupabaseNotifications] = useState<NotificationItem[]>([]);
   const [firestoreLikedIds, setFirestoreLikedIds] = useState<Set<string>>(new Set());
   const [supabaseLikedIds, setSupabaseLikedIds] = useState<Set<string>>(new Set());
+  const [bookmarkedIds, setBookmarkedIds] = useState<Set<string>>(new Set());
   const [firestoreVotedSubmissionIds, setFirestoreVotedSubmissionIds] = useState<Set<string>>(new Set());
   const [supabaseVotedSubmissionIds, setSupabaseVotedSubmissionIds] = useState<Set<string>>(new Set());
   const [votedBattleIds, setVotedBattleIds] = useState<Set<string>>(new Set());
-  const [followingIds, setFollowingIds] = useState<Set<string>>(new Set());
+  const [firestoreFollowingIds, setFirestoreFollowingIds] = useState<Set<string>>(new Set());
+  const [supabaseFollows, setSupabaseFollows] = useState<FollowEdge[]>([]);
   const [inviteUses, setInviteUses] = useState<number>(0);
   const [myReportsCount, setMyReportsCount] = useState<number>(0);
 
@@ -104,6 +126,15 @@ export default function App() {
   const [submitChallengeId, setSubmitChallengeId] = useState<string | undefined>(undefined);
   const [submitMode, setSubmitMode] = useState<'video' | 'photo'>('video');
   const [showNotifs, setShowNotifs] = useState(false);
+  const [notifFilter, setNotifFilter] = useState<'all' | 'social' | 'games'>('all');
+  const [showUserSearch, setShowUserSearch] = useState(false);
+  const [viewingProfileUid, setViewingProfileUid] = useState<string | null>(null);
+  const [followListModal, setFollowListModal] = useState<{
+    uid: string;
+    tab: 'followers' | 'following';
+  } | null>(null);
+  const [editingCaptionSub, setEditingCaptionSub] = useState<Submission | null>(null);
+  const [deletingSub, setDeletingSub] = useState<Submission | null>(null);
   const [reportTarget, setReportTarget] = useState<{
     targetType: 'submission' | 'battle' | 'comment';
     targetId: string;
@@ -125,15 +156,19 @@ export default function App() {
   };
 
   const refreshSupabaseFeed = useCallback(async () => {
-    try {
-      const [videos, vidComments] = await Promise.all([
-        fetchSupabaseVideoEntries(),
-        fetchSupabaseVideoComments(),
-      ]);
-      setSupabaseVideos(videos);
-      setSupabaseComments(vidComments);
-    } catch {
-      // Gracefully keep existing feed if Supabase policies are still initializing
+    const [videos, vidComments, sbProfiles, sbFollows] = await Promise.all([
+      fetchSupabaseVideoEntries().catch(() => null),
+      fetchSupabaseVideoComments().catch(() => null),
+      fetchSupabaseProfiles().catch(() => null),
+      fetchSupabaseFollows().catch(() => null),
+    ]);
+    if (videos) setSupabaseVideos(videos);
+    if (vidComments) setSupabaseComments(vidComments);
+    if (sbProfiles) setSupabaseProfiles(sbProfiles);
+    if (sbFollows) setSupabaseFollows(sbFollows);
+    if (auth.currentUser) {
+      const sbNotifs = await fetchMySupabaseNotifications().catch(() => null);
+      if (sbNotifs) setSupabaseNotifications(sbNotifs);
     }
   }, []);
 
@@ -167,7 +202,7 @@ export default function App() {
     const unsubs = [
       onSnapshot(
         collection(db, 'publicProfiles'),
-        (snap) => setProfiles(snap.docs.map((d) => d.data() as PublicProfile)),
+        (snap) => setFirestoreProfiles(snap.docs.map((d) => d.data() as PublicProfile)),
         (err) => handleFirestoreError(err, OperationType.LIST, 'publicProfiles')
       ),
       onSnapshot(
@@ -234,13 +269,15 @@ export default function App() {
       privateUnsubs = [];
       setAccount(null);
       setProfile(null);
-      setNotifications([]);
+      setFirestoreNotifications([]);
+      setSupabaseNotifications([]);
       setFirestoreLikedIds(new Set());
       setSupabaseLikedIds(new Set());
+      setBookmarkedIds(new Set());
       setFirestoreVotedSubmissionIds(new Set());
       setSupabaseVotedSubmissionIds(new Set());
       setVotedBattleIds(new Set());
-      setFollowingIds(new Set());
+      setFirestoreFollowingIds(new Set());
       setInviteUses(0);
       setMyReportsCount(0);
     };
@@ -250,10 +287,14 @@ export default function App() {
       setFirebaseUser(user);
       if (!user) return;
 
-      void fetchMySupabaseEngagements().then(({ likedIds: sbLikes, votedIds: sbVotes }) => {
+      void fetchMySupabaseEngagements().then(({ likedIds: sbLikes, votedIds: sbVotes, bookmarkedIds: sbMarks }) => {
         setSupabaseLikedIds(new Set(sbLikes));
         setSupabaseVotedSubmissionIds(new Set(sbVotes));
+        setBookmarkedIds(new Set(sbMarks));
       });
+      void fetchMySupabaseNotifications()
+        .then((sbNotifs) => setSupabaseNotifications(sbNotifs))
+        .catch(() => {});
 
       try {
         const res = await apiRequest<{
@@ -266,6 +307,10 @@ export default function App() {
         });
         setAccount(res.account);
         setProfile(res.profile);
+        // Sync signed-in user's profile to Supabase for searchable directory & follow lists
+        void upsertSupabaseProfile(res.profile)
+          .then(() => fetchSupabaseProfiles().then(setSupabaseProfiles).catch(() => {}))
+          .catch(() => {});
         if (res.referralApplied) {
           notify('Friend invite redeemed! You earned +100 bonus XP.');
         }
@@ -284,16 +329,22 @@ export default function App() {
         onSnapshot(
           doc(db, 'publicProfiles', user.uid),
           (snap) => {
-            if (snap.exists()) setProfile(snap.data() as PublicProfile);
+            if (snap.exists()) {
+              const p = snap.data() as PublicProfile;
+              setProfile((prev) => {
+                if (prev?.updatedAt && p.updatedAt && prev.updatedAt > p.updatedAt) return prev;
+                return p;
+              });
+            }
           },
           (err) => handleFirestoreError(err, OperationType.GET, `publicProfiles/${user.uid}`)
         ),
         onSnapshot(
           query(collection(db, 'notifications'), where('userId', '==', user.uid)),
           (snap) =>
-            setNotifications(
+            setFirestoreNotifications(
               snap.docs
-                .map((d) => d.data() as NotificationItem)
+                .map((d) => ({ ...(d.data() as NotificationItem), source: 'firestore' as const }))
                 .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
             ),
           (err) => handleFirestoreError(err, OperationType.LIST, 'notifications')
@@ -320,7 +371,7 @@ export default function App() {
         ),
         onSnapshot(
           query(collection(db, 'follows'), where('followerId', '==', user.uid)),
-          (snap) => setFollowingIds(new Set(snap.docs.map((d) => String(d.data().followingId)))),
+          (snap) => setFirestoreFollowingIds(new Set(snap.docs.map((d) => String(d.data().followingId)))),
           (err) => handleFirestoreError(err, OperationType.LIST, 'follows')
         ),
         onSnapshot(
@@ -371,12 +422,159 @@ export default function App() {
     return Array.from(byId.values()).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   }, [firestoreSubmissions, supabaseVideos]);
 
+  // Merge Firestore & Supabase creator profiles (+ fallback from submissions so every author is clickable!)
+  const profiles = useMemo(() => {
+    const byUid = new Map<string, PublicProfile>();
+    for (const p of firestoreProfiles) {
+      if (p?.uid) byUid.set(p.uid, p);
+    }
+    for (const p of supabaseProfiles) {
+      if (!p?.uid) continue;
+      const existing = byUid.get(p.uid);
+      if (!existing) {
+        byUid.set(p.uid, p);
+      } else {
+        const useSbMeta = (p.updatedAt || '') >= (existing.updatedAt || '');
+        byUid.set(p.uid, {
+          ...existing,
+          displayName: useSbMeta ? p.displayName : existing.displayName,
+          handle: useSbMeta ? p.handle : existing.handle,
+          bio: useSbMeta ? p.bio : existing.bio,
+          avatarUrl: (useSbMeta ? p.avatarUrl : existing.avatarUrl) || existing.avatarUrl || p.avatarUrl,
+          bannerTheme: useSbMeta ? p.bannerTheme : existing.bannerTheme,
+          favoriteCategory: useSbMeta ? p.favoriteCategory : existing.favoriteCategory,
+          xp: Math.max(existing.xp || 0, p.xp || 0),
+          weeklyXp: Math.max(existing.weeklyXp || 0, p.weeklyXp || 0),
+          level: Math.max(existing.level || 1, p.level || 1),
+          streakCount: Math.max(existing.streakCount || 0, p.streakCount || 0),
+          longestStreak: Math.max(existing.longestStreak || 0, p.longestStreak || 0),
+          battleWins: Math.max(existing.battleWins || 0, p.battleWins || 0),
+          battleLosses: Math.max(existing.battleLosses || 0, p.battleLosses || 0),
+          badges: Array.from(new Set([...(existing.badges || []), ...(p.badges || [])])),
+        });
+      }
+    }
+    if (profile?.uid) {
+      const existing = byUid.get(profile.uid);
+      byUid.set(profile.uid, existing ? { ...existing, ...profile } : profile);
+    }
+    for (const s of submissions) {
+      if (s.authorId && !byUid.has(s.authorId)) {
+        byUid.set(s.authorId, {
+          uid: s.authorId,
+          displayName: s.authorName || 'Creator',
+          handle: s.authorHandle || `player_${s.authorId.slice(0, 6).toLowerCase()}`,
+          bio: 'CloutQuest creator',
+          favoriteCategory: s.category || 'Creativity',
+          avatarUrl: s.authorAvatar || '',
+          bannerTheme: 'obsidian-purple',
+          xp: 100,
+          weeklyXp: 100,
+          level: 2,
+          rankTitle: 'Rookie Contender',
+          streakCount: 0,
+          longestStreak: 0,
+          badges: ['founder-member'],
+          followersCount: 0,
+          followingCount: 0,
+          entriesCount: 0,
+          votesCastCount: 0,
+          votesReceivedCount: 0,
+          likesReceivedCount: 0,
+          battleWins: 0,
+          battleLosses: 0,
+          isAdmin: false,
+        });
+      }
+    }
+    return Array.from(byUid.values());
+  }, [firestoreProfiles, supabaseProfiles, profile, submissions]);
+
+  const profileByUid = useMemo(() => {
+    const map = new Map<string, PublicProfile>();
+    for (const p of profiles) map.set(p.uid, p);
+    return map;
+  }, [profiles]);
+
+  const globalRankByUid = useMemo(() => {
+    const sorted = [...profiles].sort((a, b) => (b.xp || 0) - (a.xp || 0));
+    const map: Record<string, number> = {};
+    sorted.forEach((p, idx) => {
+      map[p.uid] = idx + 1;
+    });
+    return map;
+  }, [profiles]);
+
+  // Unified Supabase follow graph (instant counts & Followers/Following lists)
+  const { followerCounts, followingCounts, followersByUid, followingByUid, followingIds } = useMemo(() => {
+    const edgeSet = new Set<string>();
+    const edges: FollowEdge[] = [];
+    for (const e of supabaseFollows) {
+      const key = `${e.followerId}_${e.followingId}`;
+      if (!edgeSet.has(key) && e.followerId !== e.followingId) {
+        edgeSet.add(key);
+        edges.push(e);
+      }
+    }
+    if (firebaseUser) {
+      firestoreFollowingIds.forEach((targetUid) => {
+        const key = `${firebaseUser.uid}_${targetUid}`;
+        if (!edgeSet.has(key) && firebaseUser.uid !== targetUid) {
+          edgeSet.add(key);
+          edges.push({ followerId: firebaseUser.uid, followingId: targetUid, createdAt: '' });
+        }
+      });
+    }
+
+    const fCounts: Record<string, number> = {};
+    const fgCounts: Record<string, number> = {};
+    const fMap: Record<string, string[]> = {};
+    const fgMap: Record<string, string[]> = {};
+    const myFollowing = new Set<string>();
+
+    for (const e of edges) {
+      fCounts[e.followingId] = (fCounts[e.followingId] || 0) + 1;
+      fgCounts[e.followerId] = (fgCounts[e.followerId] || 0) + 1;
+      if (!fMap[e.followingId]) fMap[e.followingId] = [];
+      fMap[e.followingId].push(e.followerId);
+      if (!fgMap[e.followerId]) fgMap[e.followerId] = [];
+      fgMap[e.followerId].push(e.followingId);
+      if (firebaseUser && e.followerId === firebaseUser.uid) {
+        myFollowing.add(e.followingId);
+      }
+    }
+
+    return {
+      followerCounts: fCounts,
+      followingCounts: fgCounts,
+      followersByUid: fMap,
+      followingByUid: fgMap,
+      followingIds: myFollowing,
+    };
+  }, [supabaseFollows, firestoreFollowingIds, firebaseUser]);
+
+  const totalLikesByUid = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const s of submissions) {
+      if (s.status !== 'active') continue;
+      map[s.authorId] = (map[s.authorId] || 0) + (Number(s.likeCount) || 0);
+    }
+    return map;
+  }, [submissions]);
+
   const comments = useMemo(() => {
     const byId = new Map<string, CommentItem>();
     for (const c of firestoreComments) byId.set(c.id, c);
     for (const c of supabaseComments) byId.set(c.id, c);
     return Array.from(byId.values()).sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
   }, [firestoreComments, supabaseComments]);
+
+  const notifications = useMemo(() => {
+    const byId = new Map<string, NotificationItem>();
+    for (const n of firestoreNotifications) byId.set(n.id, n);
+    for (const n of supabaseNotifications) byId.set(n.id, n);
+    return Array.from(byId.values()).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  }, [firestoreNotifications, supabaseNotifications]);
 
   const likedIds = useMemo(() => {
     const s = new Set<string>(firestoreLikedIds);
@@ -408,7 +606,61 @@ export default function App() {
   const unreadNotifs = notifications.filter((n) => !n.read).length;
   const myTeams = teams.filter((t) => firebaseUser && t.memberIds?.includes(firebaseUser.uid));
   const mySubmissions = submissions.filter((s) => firebaseUser && s.authorId === firebaseUser.uid);
+  const bookmarkedSubmissions = useMemo(
+    () => submissions.filter((s) => bookmarkedIds.has(s.id)),
+    [submissions, bookmarkedIds]
+  );
   const sidebarAds = ads.filter((a) => a.active && a.placement === 'sidebar');
+
+  const getActorIdentity = () => {
+    const user = auth.currentUser;
+    const actorName =
+      profile?.displayName || user?.displayName || (user?.email ? user.email.split('@')[0] : 'Creator');
+    const actorHandle =
+      profile?.handle ||
+      actorName.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 20) ||
+      'creator';
+    const actorAvatar = profile?.avatarUrl || (user?.photoURL?.startsWith('https://') ? user.photoURL : '');
+    return { actorName, actorHandle, actorAvatar };
+  };
+
+  // Detect @handle mentions in captions/comments and deliver real Supabase notifications
+  const notifyMentionedUsers = useCallback(
+    (text: string, contextLabel: string, targetId = '') => {
+      if (!auth.currentUser) return;
+      const matches = text.match(/@([a-zA-Z0-9_]{3,24})/g);
+      if (!matches) return;
+      const { actorName, actorHandle, actorAvatar } = getActorIdentity();
+      const notifiedUids = new Set<string>();
+      for (const raw of matches) {
+        const handle = raw.slice(1).toLowerCase();
+        const target = profiles.find((p) => (p.handle || '').toLowerCase() === handle);
+        if (target && target.uid !== auth.currentUser.uid && !notifiedUids.has(target.uid)) {
+          notifiedUids.add(target.uid);
+          void createSupabaseNotification({
+            userId: target.uid,
+            type: 'mention',
+            message: `${actorName} (@${actorHandle}) mentioned you in ${contextLabel}: "${text.slice(0, 120)}"`,
+            actorName,
+            actorHandle,
+            actorAvatar,
+            targetId,
+          });
+        }
+      }
+    },
+    [profiles, profile]
+  );
+
+  const handleOpenProfile = (uid: string) => {
+    if (!uid) return;
+    if (firebaseUser && uid === firebaseUser.uid) {
+      setViewingProfileUid(null);
+      setActiveTab('profile');
+      return;
+    }
+    setViewingProfileUid(uid);
+  };
 
   const handleInstallApp = async () => {
     if (deferredInstall) {
@@ -419,9 +671,10 @@ export default function App() {
     }
   };
 
-  // Action Handlers (backed by Supabase for direct-storage videos & Cloud Run API for core features)
+  // Action Handlers (backed by Supabase for social graph/videos & Cloud Run API for core games)
   const handleLike = async (submissionId: string) => {
     if (!(await ensureSignedIn())) return;
+    const targetSub = submissions.find((s) => s.id === submissionId);
     if (isSupabaseVideoId(submissionId)) {
       try {
         const currentlyLiked = supabaseLikedIds.has(submissionId);
@@ -439,16 +692,103 @@ export default function App() {
               : v
           )
         );
+        if (nowLiked && targetSub && targetSub.authorId !== auth.currentUser?.uid) {
+          const { actorName, actorHandle, actorAvatar } = getActorIdentity();
+          void createSupabaseNotification({
+            userId: targetSub.authorId,
+            type: 'like',
+            message: `${actorName} (@${actorHandle}) liked your video in "${targetSub.challengeTitle}".`,
+            actorName,
+            actorHandle,
+            actorAvatar,
+            targetId: submissionId,
+          });
+        }
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Like failed.', true);
       }
       return;
     }
     try {
-      await apiRequest(`/api/submissions/${submissionId}/like`, { method: 'POST' });
+      const res = await apiRequest<{ liked: boolean }>(`/api/submissions/${submissionId}/like`, { method: 'POST' });
+      if (res?.liked && targetSub && targetSub.authorId !== auth.currentUser?.uid) {
+        const { actorName, actorHandle, actorAvatar } = getActorIdentity();
+        void createSupabaseNotification({
+          userId: targetSub.authorId,
+          type: 'like',
+          message: `${actorName} (@${actorHandle}) liked your photo in "${targetSub.challengeTitle}".`,
+          actorName,
+          actorHandle,
+          actorAvatar,
+          targetId: submissionId,
+        });
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Like failed.', true);
     }
+  };
+
+  const handleToggleBookmark = async (sub: Submission) => {
+    if (!(await ensureSignedIn())) return;
+    const currentlyBookmarked = bookmarkedIds.has(sub.id);
+    // Optimistic update
+    setBookmarkedIds((prev) => {
+      const next = new Set(prev);
+      if (currentlyBookmarked) next.delete(sub.id);
+      else next.add(sub.id);
+      return next;
+    });
+    try {
+      const nowSaved = await toggleSupabaseBookmark(sub.id, currentlyBookmarked);
+      notify(nowSaved ? 'Saved to your Bookmarks!' : 'Removed from Bookmarks.');
+    } catch (err) {
+      // Revert optimistic update on failure
+      setBookmarkedIds((prev) => {
+        const next = new Set(prev);
+        if (currentlyBookmarked) next.add(sub.id);
+        else next.delete(sub.id);
+        return next;
+      });
+      notify(err instanceof Error ? err.message : 'Could not update bookmark.', true);
+    }
+  };
+
+  const handleEditCaption = async (sub: Submission, nextCaption: string) => {
+    if (!(await ensureSignedIn())) throw new Error('Please sign in first.');
+    if (isSupabaseVideoId(sub.id)) {
+      const updated = await updateSupabaseVideoCaption(sub.id, nextCaption);
+      setSupabaseVideos((prev) =>
+        prev.map((v) => (v.id === sub.id ? { ...v, caption: updated || nextCaption } : v))
+      );
+    } else {
+      await apiRequest(`/api/submissions/${sub.id}`, {
+        method: 'PATCH',
+        body: { caption: nextCaption },
+      });
+      setFirestoreSubmissions((prev) =>
+        prev.map((s) => (s.id === sub.id ? { ...s, caption: nextCaption } : s))
+      );
+    }
+    notifyMentionedUsers(nextCaption, 'a caption', sub.id);
+    notify('Caption updated!');
+  };
+
+  const handleDeletePost = async (sub: Submission) => {
+    if (!(await ensureSignedIn())) throw new Error('Please sign in first.');
+    if (isSupabaseVideoId(sub.id)) {
+      await deleteSupabaseVideoEntry(sub);
+      setSupabaseVideos((prev) => prev.filter((v) => v.id !== sub.id));
+    } else {
+      await apiRequest(`/api/submissions/${sub.id}`, { method: 'DELETE' });
+      setFirestoreSubmissions((prev) => prev.filter((s) => s.id !== sub.id));
+    }
+    setBookmarkedIds((prev) => {
+      if (!prev.has(sub.id)) return prev;
+      const next = new Set(prev);
+      next.delete(sub.id);
+      return next;
+    });
+    notify('Post permanently deleted from feeds, profile, storage, and database.');
   };
 
   const handleVoteSubmission = async (submissionId: string, dwellMs: number) => {
@@ -498,19 +838,26 @@ export default function App() {
 
   const handleComment = async (submissionId: string, body: string) => {
     if (!(await ensureSignedIn())) return;
+    const targetSub = submissions.find((s) => s.id === submissionId);
+    const { actorName, actorHandle, actorAvatar } = getActorIdentity();
     if (isSupabaseVideoId(submissionId)) {
       try {
-        const user = auth.currentUser;
-        const authorName =
-          profile?.displayName || user?.displayName || (user?.email ? user.email.split('@')[0] : 'Creator');
-        const authorHandle =
-          profile?.handle ||
-          authorName.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 20) ||
-          'creator';
-        await postSupabaseVideoComment(submissionId, body, authorName, authorHandle);
+        await postSupabaseVideoComment(submissionId, body, actorName, actorHandle);
         setSupabaseVideos((prev) =>
           prev.map((v) => (v.id === submissionId ? { ...v, commentCount: (v.commentCount || 0) + 1 } : v))
         );
+        if (targetSub && targetSub.authorId !== auth.currentUser?.uid) {
+          void createSupabaseNotification({
+            userId: targetSub.authorId,
+            type: 'comment',
+            message: `${actorName} (@${actorHandle}) commented: "${body.slice(0, 120)}"`,
+            actorName,
+            actorHandle,
+            actorAvatar,
+            targetId: submissionId,
+          });
+        }
+        notifyMentionedUsers(body, 'a comment', submissionId);
         void refreshSupabaseFeed();
         notify('Comment posted! +5 XP');
       } catch (err) {
@@ -520,6 +867,18 @@ export default function App() {
     }
     try {
       await apiRequest(`/api/submissions/${submissionId}/comments`, { method: 'POST', body: { body } });
+      if (targetSub && targetSub.authorId !== auth.currentUser?.uid) {
+        void createSupabaseNotification({
+          userId: targetSub.authorId,
+          type: 'comment',
+          message: `${actorName} (@${actorHandle}) commented: "${body.slice(0, 120)}"`,
+          actorName,
+          actorHandle,
+          actorAvatar,
+          targetId: submissionId,
+        });
+      }
+      notifyMentionedUsers(body, 'a comment', submissionId);
       notify('Comment posted! +5 XP');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Comment failed.', true);
@@ -550,15 +909,70 @@ export default function App() {
 
   const handleFollow = async (targetUid: string) => {
     if (!(await ensureSignedIn())) return;
-    try {
-      const res = await apiRequest<{ following: boolean }>('/api/follows', {
-        method: 'POST',
-        body: { targetUid },
+    const myUid = auth.currentUser?.uid;
+    if (!myUid || myUid === targetUid) return;
+
+    const currentlyFollowing = followingIds.has(targetUid);
+    // Optimistic update so follower & following counts update IMMEDIATELY
+    setSupabaseFollows((prev) => {
+      if (currentlyFollowing) {
+        return prev.filter((e) => !(e.followerId === myUid && e.followingId === targetUid));
+      }
+      return [
+        { followerId: myUid, followingId: targetUid, createdAt: new Date().toISOString() },
+        ...prev.filter((e) => !(e.followerId === myUid && e.followingId === targetUid)),
+      ];
+    });
+    if (currentlyFollowing && firestoreFollowingIds.has(targetUid)) {
+      setFirestoreFollowingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(targetUid);
+        return next;
       });
-      notify(res.following ? 'Following creator!' : 'Unfollowed creator.');
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Could not update follow.', true);
     }
+
+    try {
+      const nowFollowing = await toggleSupabaseFollow(targetUid, currentlyFollowing);
+      const targetProfile = profileByUid.get(targetUid);
+      notify(
+        nowFollowing
+          ? `Following ${targetProfile ? `@${targetProfile.handle}` : 'creator'}!`
+          : `Unfollowed ${targetProfile ? `@${targetProfile.handle}` : 'creator'}.`
+      );
+      if (nowFollowing) {
+        const { actorName, actorHandle, actorAvatar } = getActorIdentity();
+        void createSupabaseNotification({
+          userId: targetUid,
+          type: 'follow',
+          message: `${actorName} (@${actorHandle}) started following you!`,
+          actorName,
+          actorHandle,
+          actorAvatar,
+          targetId: myUid,
+        });
+      }
+      // Best-effort sync to legacy Firestore follows for badge tracking (never blocks!)
+      void apiRequest('/api/follows', { method: 'POST', body: { targetUid } }).catch(() => {});
+    } catch (err) {
+      // Revert optimistic update
+      void fetchSupabaseFollows().then(setSupabaseFollows).catch(() => {});
+      notify(err instanceof Error ? err.message : 'Could not update follow status.', true);
+    }
+  };
+
+  const handleSendGameInvite = async (targetProfile: PublicProfile, gameLabel: string, targetTab: string) => {
+    if (!(await ensureSignedIn())) return;
+    const { actorName, actorHandle, actorAvatar } = getActorIdentity();
+    await createSupabaseNotification({
+      userId: targetProfile.uid,
+      type: 'game_invite',
+      message: `${actorName} (@${actorHandle}) invited you to play: ${gameLabel}!`,
+      actorName,
+      actorHandle,
+      actorAvatar,
+      targetId: targetTab,
+    });
+    notify(`Game invitation sent to @${targetProfile.handle}!`);
   };
 
   const handleCreateChallenge = async (payload: {
@@ -596,10 +1010,11 @@ export default function App() {
   }) => {
     if (!(await ensureSignedIn())) return;
     try {
-      const res = await apiRequest<{ xpEarned: number }>('/api/submissions', {
+      const res = await apiRequest<{ xpEarned: number; submission?: { id: string } }>('/api/submissions', {
         method: 'POST',
         body: payload,
       });
+      notifyMentionedUsers(payload.caption, 'a photo drop', res.submission?.id || '');
       notify(`Entry dropped to the Discovery Feed! +${res.xpEarned} XP`);
       setActiveTab('feed');
     } catch (err) {
@@ -730,12 +1145,61 @@ export default function App() {
     avatarUrl?: string;
   }) => {
     if (!(await ensureSignedIn())) return;
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+
+    const updatedProfile: PublicProfile = {
+      ...(profile || {
+        uid,
+        displayName: payload.displayName,
+        handle: payload.handle,
+        bio: payload.bio,
+        favoriteCategory: payload.favoriteCategory,
+        avatarUrl: payload.avatarUrl || '',
+        bannerTheme: payload.bannerTheme,
+        xp: 100,
+        weeklyXp: 100,
+        level: 2,
+        rankTitle: 'Rookie Contender',
+        streakCount: 0,
+        longestStreak: 0,
+        badges: ['founder-member'],
+        followersCount: 0,
+        followingCount: 0,
+        entriesCount: 0,
+        votesCastCount: 0,
+        votesReceivedCount: 0,
+        likesReceivedCount: 0,
+        battleWins: 0,
+        battleLosses: 0,
+        isAdmin: false,
+      }),
+      displayName: payload.displayName.trim(),
+      handle: payload.handle.trim().toLowerCase().replace(/^@/, ''),
+      bio: payload.bio.trim(),
+      favoriteCategory: payload.favoriteCategory,
+      bannerTheme: payload.bannerTheme,
+      avatarUrl: payload.avatarUrl || profile?.avatarUrl || '',
+      updatedAt: new Date().toISOString(),
+    };
+
     try {
-      await apiRequest('/api/profile', { method: 'PATCH', body: payload });
-      notify('Profile customized and saved!');
+      // Persist immediately in Supabase (reliable even during Firestore quota spikes) + Firestore
+      await upsertSupabaseProfile(updatedProfile);
+      setProfile(updatedProfile);
+      setSupabaseProfiles((prev) => [updatedProfile, ...prev.filter((p) => p.uid !== uid)]);
+      void apiRequest('/api/profile', { method: 'PATCH', body: payload }).catch(() => {});
+      notify('Profile & bio saved!');
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Could not update profile.', true);
-      throw err;
+      // Fallback to Cloud Run API if Supabase user_profiles SQL hasn't been run yet
+      try {
+        await apiRequest('/api/profile', { method: 'PATCH', body: payload });
+        setProfile(updatedProfile);
+        notify('Profile & bio saved!');
+      } catch (apiErr) {
+        notify(apiErr instanceof Error ? apiErr.message : err instanceof Error ? err.message : 'Could not update profile.', true);
+        throw apiErr;
+      }
     }
   };
 
@@ -770,11 +1234,12 @@ export default function App() {
 
   const handleMarkAllRead = async () => {
     if (!firebaseUser) return;
-    try {
-      await apiRequest('/api/notifications/read', { method: 'POST' });
-    } catch {
-      // ignore
-    }
+    setSupabaseNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    setFirestoreNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    await Promise.allSettled([
+      markSupabaseNotificationsRead(),
+      apiRequest('/api/notifications/read', { method: 'POST' }),
+    ]);
   };
 
   const handleAdClick = (ad: AdPlacement) => {
@@ -906,6 +1371,17 @@ export default function App() {
           </div>
 
           <div className="cq-topbar-actions">
+            <button
+              id="topbar-search-btn"
+              className="btn-ghost"
+              style={{ padding: '8px 11px' }}
+              aria-label="Search creators"
+              title="Search creators"
+              onClick={() => setShowUserSearch(true)}
+            >
+              <Search size={17} />
+            </button>
+
             {isAdmin && (
               <button
                 className="btn-gold"
@@ -990,18 +1466,26 @@ export default function App() {
           {activeTab === 'feed' && (
             <DiscoveryFeed
               submissions={submissions}
+              profiles={profiles}
               commentsBySubmission={commentsBySubmission}
               likedIds={likedIds}
+              bookmarkedIds={bookmarkedIds}
               votedSubmissionIds={votedSubmissionIds}
               followingIds={followingIds}
               ads={ads}
               currentUserId={firebaseUser?.uid}
               currentProfile={profile}
+              isAdmin={isAdmin}
               onLike={handleLike}
+              onToggleBookmark={handleToggleBookmark}
               onVote={handleVoteSubmission}
               onComment={handleComment}
               onShare={handleShare}
               onFollow={handleFollow}
+              onEditCaption={(sub) => setEditingCaptionSub(sub)}
+              onDeletePost={(sub) => setDeletingSub(sub)}
+              onSelectProfile={handleOpenProfile}
+              onOpenUserSearch={() => setShowUserSearch(true)}
               onReport={(targetType, targetId, targetAuthorId) =>
                 setReportTarget({ targetType, targetId, targetAuthorId })
               }
@@ -1060,8 +1544,10 @@ export default function App() {
               profiles={profiles}
               teams={teams}
               followingIds={followingIds}
+              followerCounts={followerCounts}
               currentUserId={firebaseUser?.uid}
               onFollow={handleFollow}
+              onSelectProfile={handleOpenProfile}
             />
           )}
 
@@ -1074,9 +1560,22 @@ export default function App() {
               account={account ? { ...account, referralCount: Math.max(account.referralCount || 0, inviteUses) } : null}
               profile={profile}
               mySubmissions={mySubmissions}
+              bookmarkedSubmissions={bookmarkedSubmissions}
+              bookmarkedIds={bookmarkedIds}
+              followersCount={firebaseUser ? followerCounts[firebaseUser.uid] || 0 : 0}
+              followingCount={firebaseUser ? followingCounts[firebaseUser.uid] || 0 : 0}
+              totalLikes={firebaseUser ? totalLikesByUid[firebaseUser.uid] || 0 : 0}
+              globalRank={firebaseUser ? globalRankByUid[firebaseUser.uid] || 0 : 0}
+              isAdmin={isAdmin}
               onSignIn={ensureSignedIn}
               onClaimStreak={handleClaimStreak}
               onUpdateProfile={handleUpdateProfile}
+              onOpenFollowList={(uid, tab) => setFollowListModal({ uid, tab })}
+              onEditCaption={(sub) => setEditingCaptionSub(sub)}
+              onDeletePost={(sub) => setDeletingSub(sub)}
+              onShare={handleShare}
+              onToggleBookmark={handleToggleBookmark}
+              onSelectProfile={handleOpenProfile}
             />
           )}
 
@@ -1126,6 +1625,7 @@ export default function App() {
           onSubmitPhoto={handleCreateSubmission}
           onVideoPublished={(newSubmission, xpEarned) => {
             setSupabaseVideos((prev) => [newSubmission, ...prev.filter((v) => v.id !== newSubmission.id)]);
+            notifyMentionedUsers(newSubmission.caption, 'a video drop', newSubmission.id);
             notify(`Video published to the Discovery Feed! +${xpEarned} XP`);
             setActiveTab('feed');
             void refreshSupabaseFeed();
@@ -1133,11 +1633,89 @@ export default function App() {
         />
       )}
 
-      {/* Notifications Drawer */}
+      {/* User Search Modal */}
+      {showUserSearch && (
+        <UserSearchModal
+          profiles={profiles}
+          followingIds={followingIds}
+          followerCounts={followerCounts}
+          currentUserId={firebaseUser?.uid}
+          onClose={() => setShowUserSearch(false)}
+          onFollow={handleFollow}
+          onSelectProfile={handleOpenProfile}
+        />
+      )}
+
+      {/* Creator Profile Modal (clickable usernames & profile pictures everywhere!) */}
+      {viewingProfileUid && profileByUid.get(viewingProfileUid) && (
+        <CreatorProfileModal
+          creator={profileByUid.get(viewingProfileUid)!}
+          globalRank={globalRankByUid[viewingProfileUid] || 0}
+          posts={submissions.filter((s) => s.authorId === viewingProfileUid && s.status === 'active')}
+          followersCount={followerCounts[viewingProfileUid] || 0}
+          followingCount={followingCounts[viewingProfileUid] || 0}
+          totalLikes={totalLikesByUid[viewingProfileUid] || 0}
+          isFollowing={followingIds.has(viewingProfileUid)}
+          isOwnProfile={firebaseUser?.uid === viewingProfileUid}
+          isAdmin={isAdmin}
+          bookmarkedIds={bookmarkedIds}
+          challenges={challenges}
+          battles={battles}
+          teams={teams}
+          onClose={() => setViewingProfileUid(null)}
+          onFollow={handleFollow}
+          onOpenFollowList={(uid, tab) => setFollowListModal({ uid, tab })}
+          onSendGameInvite={handleSendGameInvite}
+          onEditCaption={(sub) => setEditingCaptionSub(sub)}
+          onDeletePost={(sub) => setDeletingSub(sub)}
+          onShare={handleShare}
+          onToggleBookmark={handleToggleBookmark}
+          onReport={(sub) => setReportTarget({ targetType: 'submission', targetId: sub.id, targetAuthorId: sub.authorId })}
+        />
+      )}
+
+      {/* Followers / Following List Modal */}
+      {followListModal && profileByUid.get(followListModal.uid) && (
+        <FollowListModal
+          targetProfile={profileByUid.get(followListModal.uid)!}
+          initialTab={followListModal.tab}
+          followers={(followersByUid[followListModal.uid] || [])
+            .map((id) => profileByUid.get(id))
+            .filter((p): p is PublicProfile => Boolean(p))}
+          following={(followingByUid[followListModal.uid] || [])
+            .map((id) => profileByUid.get(id))
+            .filter((p): p is PublicProfile => Boolean(p))}
+          myFollowingIds={followingIds}
+          currentUserId={firebaseUser?.uid}
+          onClose={() => setFollowListModal(null)}
+          onFollow={handleFollow}
+          onSelectProfile={handleOpenProfile}
+        />
+      )}
+
+      {/* Edit Caption Modal */}
+      {editingCaptionSub && (
+        <EditCaptionModal
+          submission={editingCaptionSub}
+          onClose={() => setEditingCaptionSub(null)}
+          onSave={handleEditCaption}
+        />
+      )}
+
+      {/* Permanent Delete Confirmation Modal */}
+      {deletingSub && (
+        <DeleteConfirmModal
+          submission={deletingSub}
+          onClose={() => setDeletingSub(null)}
+          onConfirmDelete={handleDeletePost}
+        />
+      )}
+
+      {/* Upgraded Notifications Drawer (Followers, Likes, Comments, Mentions, Game Invites) */}
       {showNotifs && (
         <div className="cq-modal-backdrop" onClick={() => setShowNotifs(false)}>
           <div className="cq-modal" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
               <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.25rem' }}>Notifications</h2>
               <div style={{ display: 'flex', gap: 8 }}>
                 {unreadNotifs > 0 && (
@@ -1148,32 +1726,100 @@ export default function App() {
                 <button className="btn-ghost" onClick={() => setShowNotifs(false)}><X size={16} /></button>
               </div>
             </div>
-            {!firebaseUser ? (
-              <p style={{ color: 'var(--text-secondary)', fontSize: '0.88rem' }}>
-                Sign in with Google to receive live battle, vote, streak, and follower notifications.
-              </p>
-            ) : notifications.length === 0 ? (
-              <p style={{ color: 'var(--text-secondary)', fontSize: '0.88rem' }}>No notifications yet.</p>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 360, overflowY: 'auto' }}>
-                {notifications.map((n) => (
-                  <div
-                    key={n.id}
-                    style={{
-                      padding: 11,
-                      borderRadius: 11,
-                      background: n.read ? 'rgba(255,255,255,0.03)' : 'rgba(0,229,255,0.09)',
-                      border: n.read ? '1px solid rgba(255,255,255,0.07)' : '1px solid rgba(0,229,255,0.35)',
-                    }}
-                  >
-                    <div style={{ fontSize: '0.86rem', color: 'var(--text-primary)' }}>{n.message}</div>
-                    <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: 4 }}>
-                      {new Date(n.createdAt).toLocaleString()}
-                    </div>
-                  </div>
-                ))}
+
+            {firebaseUser && (
+              <div style={{ display: 'flex', gap: 6, marginBottom: 12, flexWrap: 'wrap' }}>
+                <button className={`cq-chip ${notifFilter === 'all' ? 'active' : ''}`} onClick={() => setNotifFilter('all')}>
+                  All ({notifications.length})
+                </button>
+                <button className={`cq-chip ${notifFilter === 'social' ? 'active' : ''}`} onClick={() => setNotifFilter('social')}>
+                  Social (Follows / Likes / @Mentions)
+                </button>
+                <button className={`cq-chip ${notifFilter === 'games' ? 'active' : ''}`} onClick={() => setNotifFilter('games')}>
+                  Game Invites &amp; Arena
+                </button>
               </div>
             )}
+
+            {!firebaseUser ? (
+              <p style={{ color: 'var(--text-secondary)', fontSize: '0.88rem' }}>
+                Sign in with Google to receive live follower, like, comment, @mention, and game invitation notifications.
+              </p>
+            ) : (() => {
+                const visibleNotifs = notifications.filter((n) => {
+                  if (notifFilter === 'social') return ['follow', 'like', 'comment', 'mention'].includes(n.type);
+                  if (notifFilter === 'games') return ['game_invite', 'battle', 'battle_vote', 'battle_win', 'team', 'vote', 'streak', 'invite'].includes(n.type);
+                  return true;
+                });
+                if (visibleNotifs.length === 0) {
+                  return <p style={{ color: 'var(--text-secondary)', fontSize: '0.88rem', padding: '16px 0' }}>No notifications in this category yet.</p>;
+                }
+                return (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 380, overflowY: 'auto' }}>
+                    {visibleNotifs.map((n) => {
+                      const icon =
+                        n.type === 'follow' ? <UserPlus size={15} color="#00e5ff" /> :
+                        n.type === 'like' ? <Heart size={15} color="#ff4d6d" /> :
+                        n.type === 'comment' ? <MessageCircle size={15} color="#a855f7" /> :
+                        n.type === 'mention' ? <AtSign size={15} color="#00e5ff" /> :
+                        n.type === 'game_invite' || n.type.startsWith('battle') ? <Swords size={15} color="#f5c542" /> :
+                        <Bell size={15} color="#f5c542" />;
+                      return (
+                        <div
+                          key={n.id}
+                          style={{
+                            padding: 11,
+                            borderRadius: 11,
+                            background: n.read ? 'rgba(255,255,255,0.03)' : 'rgba(0,229,255,0.09)',
+                            border: n.read ? '1px solid rgba(255,255,255,0.07)' : '1px solid rgba(0,229,255,0.35)',
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            gap: 10,
+                          }}
+                        >
+                          <div style={{ marginTop: 2, flexShrink: 0 }}>{icon}</div>
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ fontSize: '0.86rem', color: 'var(--text-primary)' }}>{n.message}</div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 6, flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                                {new Date(n.createdAt).toLocaleString()}
+                              </span>
+                              {n.actorId && (
+                                <button
+                                  type="button"
+                                  style={{ fontSize: '0.74rem', color: 'var(--blue-400)', fontWeight: 700 }}
+                                  onClick={() => {
+                                    setShowNotifs(false);
+                                    handleOpenProfile(n.actorId!);
+                                  }}
+                                >
+                                  View Profile
+                                </button>
+                              )}
+                              {n.type === 'game_invite' && (
+                                <button
+                                  type="button"
+                                  className="btn-gold"
+                                  style={{ padding: '4px 10px', fontSize: '0.72rem' }}
+                                  onClick={() => {
+                                    setShowNotifs(false);
+                                    const tab = (['battles', 'challenges', 'teams'].includes(n.targetId || '')
+                                      ? n.targetId
+                                      : 'battles') as ActiveTab;
+                                    setActiveTab(tab);
+                                  }}
+                                >
+                                  Join Game
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
           </div>
         </div>
       )}

@@ -823,4 +823,133 @@ a {
   .cq-vs-badge {
     top: 50%;
   }
+  .cq-vertical-scroller {
+    max-height: calc(100dvh - 188px);
+  }
+  .cq-reel-card {
+    min-height: min(560px, calc(100dvh - 200px));
+    max-height: calc(100dvh - 196px);
+  }
 }
+
+/* For You / Following Feed Tabs */
+.cq-feed-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px;
+  border-radius: 14px;
+  background: rgba(16, 16, 30, 0.9);
+  border: 1px solid var(--border-subtle);
+}
+
+.cq-feed-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  border-radius: 10px;
+  font-family: var(--font-display);
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+  transition: all 0.18s ease;
+}
+
+.cq-feed-tab.active {
+  color: #fff;
+  background: linear-gradient(135deg, rgba(124, 58, 237, 0.72), rgba(0, 229, 255, 0.34));
+  border: 1px solid rgba(0, 229, 255, 0.45);
+  box-shadow: 0 0 16px rgba(124, 58, 237, 0.28);
+}
+
+/* Three-dot Post Menu Items */
+.cq-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: 9px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  text-align: left;
+  transition: background 0.14s ease;
+}
+
+.cq-menu-item:hover {
+  background: rgba(168, 85, 247, 0.18);
+}
+
+.cq-menu-item.danger {
+  color: #fda4af;
+}
+
+.cq-menu-item.danger:hover {
+  background: rgba(255, 77, 109, 0.22);
+}
+
+.cq-rail-btn.active-bookmark .cq-rail-circle {
+  background: rgba(245, 197, 66, 0.22);
+  border-color: var(--gold-400);
+  color: var(--gold-400);
+}
+
+/* Profile Social Stats & Media Grid */
+.cq-mini-stat {
+  padding: 10px 8px;
+  border-radius: 12px;
+  background: rgba(8, 8, 18, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  text-align: center;
+  transition: border-color 0.16s ease, transform 0.16s ease;
+}
+
+.cq-mini-stat.clickable:hover {
+  border-color: var(--blue-400);
+  transform: translateY(-1px);
+}
+
+.cq-mini-stat-val {
+  font-family: var(--font-display);
+  font-size: 1.2rem;
+  font-weight: 700;
+  color: #fff;
+  line-height: 1.1;
+}
+
+.cq-mini-stat-lbl {
+  font-size: 0.7rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-top: 3px;
+}
+
+.cq-media-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 680px) {
+  .cq-media-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+}
+
+.cq-media-tile {
+  border-radius: 13px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #0a0a14;
+  transition: border-color 0.18s ease, transform 0.18s ease;
+}
+
+.cq-media-tile:hover {
+  border-color: rgba(0, 229, 255, 0.4);
+}
+

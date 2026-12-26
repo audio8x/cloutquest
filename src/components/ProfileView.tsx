@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Flame,
   Award,
@@ -10,6 +10,12 @@ import {
   Save,
   Share2,
   UserCheck,
+  Trophy,
+  Heart,
+  Film,
+  Camera,
+  Bookmark,
+  Swords,
 } from 'lucide-react';
 import {
   BADGE_CATALOG,
@@ -20,11 +26,20 @@ import {
   xpProgressForLevel,
 } from '../types';
 import { compressImageFile, formatBytes } from '../utils/imageCompress';
+import { formatDuration } from '../utils/videoProcess';
+import { PostActionMenu } from './PostMenuModals';
 
 interface ProfileViewProps {
   account: UserAccount | null;
   profile: PublicProfile | null;
   mySubmissions: Submission[];
+  bookmarkedSubmissions: Submission[];
+  bookmarkedIds: Set<string>;
+  followersCount: number;
+  followingCount: number;
+  totalLikes: number;
+  globalRank: number;
+  isAdmin: boolean;
   onSignIn: () => void;
   onClaimStreak: () => Promise<void>;
   onUpdateProfile: (payload: {
@@ -35,6 +50,12 @@ interface ProfileViewProps {
     bannerTheme: PublicProfile['bannerTheme'];
     avatarUrl?: string;
   }) => Promise<void>;
+  onOpenFollowList: (uid: string, tab: 'followers' | 'following') => void;
+  onEditCaption: (sub: Submission) => void;
+  onDeletePost: (sub: Submission) => void;
+  onShare: (sub: Submission) => void;
+  onToggleBookmark: (sub: Submission) => void;
+  onSelectProfile: (uid: string) => void;
 }
 
 const FREE_THEMES: { id: PublicProfile['bannerTheme']; label: string }[] = [
@@ -48,9 +69,22 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   account,
   profile,
   mySubmissions,
+  bookmarkedSubmissions,
+  bookmarkedIds,
+  followersCount,
+  followingCount,
+  totalLikes,
+  globalRank,
+  isAdmin,
   onSignIn,
   onClaimStreak,
   onUpdateProfile,
+  onOpenFollowList,
+  onEditCaption,
+  onDeletePost,
+  onShare,
+  onToggleBookmark,
+  onSelectProfile,
 }) => {
   const [editing, setEditing] = useState(false);
   const [displayName, setDisplayName] = useState(profile?.displayName || '');
@@ -63,6 +97,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState(false);
   const [claiming, setClaiming] = useState(false);
+  const [gridTab, setGridTab] = useState<'all' | 'video' | 'photo' | 'bookmarks'>('all');
+
+  const gridItems = useMemo(() => {
+    if (gridTab === 'bookmarks') return bookmarkedSubmissions;
+    if (gridTab === 'video') return mySubmissions.filter((s) => s.mediaType === 'video');
+    if (gridTab === 'photo') return mySubmissions.filter((s) => s.mediaType === 'photo');
+    return mySubmissions;
+  }, [gridTab, mySubmissions, bookmarkedSubmissions]);
 
   if (!profile || !account) {
     return (
@@ -70,7 +112,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         <UserCheck size={36} color="#a855f7" />
         <h1 className="cq-h1" style={{ fontSize: '1.45rem' }}>Your CloutQuest Profile</h1>
         <p style={{ color: 'var(--text-secondary)', maxWidth: 420 }}>
-          Sign in with Google to customize your profile, claim daily login streaks, collect achievement badges, and invite friends for bonus XP.
+          Sign in with Google to customize your profile, build your following, claim daily streaks, collect achievement badges, and manage your uploaded photos &amp; videos.
         </p>
         <button className="btn-glow" onClick={onSignIn}>Sign in with Google</button>
       </section>
@@ -136,9 +178,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
             {profile.avatarUrl ? (
-              <img src={profile.avatarUrl} alt={profile.displayName} className="cq-avatar" style={{ width: 72, height: 72 }} />
+              <img src={profile.avatarUrl} alt={profile.displayName} className="cq-avatar" style={{ width: 76, height: 76 }} />
             ) : (
-              <div className="cq-avatar" style={{ width: 72, height: 72, fontSize: '1.6rem' }}>
+              <div className="cq-avatar" style={{ width: 76, height: 76, fontSize: '1.65rem' }}>
                 {(profile.displayName || 'C')[0].toUpperCase()}
               </div>
             )}
@@ -146,12 +188,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <h1 className="cq-h1" style={{ fontSize: '1.55rem' }}>{profile.displayName}</h1>
                 <span className="cq-pill gold">LVL {profile.level}</span>
-                {account.role !== 'user' && <span className="cq-pill blue">{account.role.toUpperCase()}</span>}
+                {globalRank > 0 && (
+                  <span className="cq-pill blue">
+                    <Trophy size={11} /> Rank #{globalRank}
+                  </span>
+                )}
+                {account.role !== 'user' && <span className="cq-pill purple">{account.role.toUpperCase()}</span>}
               </div>
-              <div style={{ color: 'var(--blue-400)', fontWeight: 700, fontSize: '0.88rem' }}>
+              <div style={{ color: 'var(--blue-400)', fontWeight: 700, fontSize: '0.88rem', marginTop: 2 }}>
                 @{profile.handle} • {profile.rankTitle}
               </div>
-              <p style={{ color: '#e2e8f0', fontSize: '0.88rem', marginTop: 6, maxWidth: 520 }}>{profile.bio}</p>
+              <p style={{ color: '#e2e8f0', fontSize: '0.88rem', marginTop: 6, maxWidth: 540 }}>{profile.bio}</p>
             </div>
           </div>
 
@@ -173,13 +220,49 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               {claimedToday ? `Streak Claimed (${profile.streakCount}d)` : 'Claim Daily Streak (+50 XP)'}
             </button>
             <button id="edit-profile-btn" className="btn-ghost" onClick={startEdit}>
-              Customize Profile
+              Edit Profile &amp; Bio
             </button>
           </div>
         </div>
 
+        {/* Social Stats Bar (Posts / Followers / Following / Total Likes / Battle Record) */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: 10, marginTop: 18 }}>
+          <div className="cq-mini-stat">
+            <div className="cq-mini-stat-val">{mySubmissions.length}</div>
+            <div className="cq-mini-stat-lbl">Posts</div>
+          </div>
+          <button
+            type="button"
+            id="profile-followers-btn"
+            className="cq-mini-stat clickable"
+            onClick={() => onOpenFollowList(profile.uid, 'followers')}
+          >
+            <div className="cq-mini-stat-val">{followersCount}</div>
+            <div className="cq-mini-stat-lbl">Followers</div>
+          </button>
+          <button
+            type="button"
+            id="profile-following-btn"
+            className="cq-mini-stat clickable"
+            onClick={() => onOpenFollowList(profile.uid, 'following')}
+          >
+            <div className="cq-mini-stat-val">{followingCount}</div>
+            <div className="cq-mini-stat-lbl">Following</div>
+          </button>
+          <div className="cq-mini-stat">
+            <div className="cq-mini-stat-val">{totalLikes}</div>
+            <div className="cq-mini-stat-lbl">Total Likes</div>
+          </div>
+          <div className="cq-mini-stat">
+            <div className="cq-mini-stat-val" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <Swords size={15} color="#f5c542" /> {profile.battleWins || 0}W/{profile.battleLosses || 0}L
+            </div>
+            <div className="cq-mini-stat-lbl">1v1 Record</div>
+          </div>
+        </div>
+
         {/* Animated XP Bar */}
-        <div style={{ marginTop: 18 }}>
+        <div style={{ marginTop: 16 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', marginBottom: 6 }}>
             <span style={{ fontWeight: 700 }}>Level {profile.level} Progress</span>
             <span style={{ color: 'var(--gold-400)', fontWeight: 700 }}>
@@ -195,7 +278,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       {/* Edit Profile Panel */}
       {editing && (
         <form onSubmit={handleSave} className="cq-card" style={{ marginBottom: 18 }}>
-          <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.15rem', marginBottom: 14 }}>Customize Profile</h2>
+          <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.15rem', marginBottom: 14 }}>Edit Profile &amp; Bio</h2>
           <div className="cq-grid-2" style={{ gap: 12 }}>
             <div className="cq-field">
               <label className="cq-label">Display Name</label>
@@ -219,11 +302,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </div>
           </div>
           <div className="cq-field">
-            <label className="cq-label">Bio</label>
+            <label className="cq-label">Biography</label>
             <textarea className="cq-textarea" rows={2} maxLength={240} value={bio} onChange={(e) => setBio(e.target.value)} />
           </div>
           <div className="cq-field">
-            <label className="cq-label">Profile Avatar Photo (Optional)</label>
+            <label className="cq-label">Profile Picture (Optional)</label>
             <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
               <label className="btn-ghost" style={{ cursor: 'pointer' }}>
                 <Upload size={14} /> Upload Avatar
@@ -241,12 +324,117 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         </form>
       )}
 
-      <div className="cq-grid-2" style={{ marginBottom: 18 }}>
-        {/* Collectible Badges & Achievements */}
+      {/* Uploaded Pictures & Videos Grid + Bookmarks */}
+      <div className="cq-card" style={{ marginBottom: 18 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 14 }}>
+          <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.18rem' }}>
+            {gridTab === 'bookmarks'
+              ? `Saved Bookmarks (${bookmarkedSubmissions.length})`
+              : `Your Uploads (${mySubmissions.length})`}
+          </h2>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <button className={`cq-chip ${gridTab === 'all' ? 'active' : ''}`} onClick={() => setGridTab('all')}>
+              All ({mySubmissions.length})
+            </button>
+            <button className={`cq-chip ${gridTab === 'video' ? 'active' : ''}`} onClick={() => setGridTab('video')}>
+              <Film size={12} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+              Videos
+            </button>
+            <button className={`cq-chip ${gridTab === 'photo' ? 'active' : ''}`} onClick={() => setGridTab('photo')}>
+              <Camera size={12} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+              Photos
+            </button>
+            <button className={`cq-chip ${gridTab === 'bookmarks' ? 'active' : ''}`} onClick={() => setGridTab('bookmarks')}>
+              <Bookmark size={12} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+              Saved ({bookmarkedSubmissions.length})
+            </button>
+          </div>
+        </div>
+
+        {gridItems.length === 0 ? (
+          <p style={{ color: 'var(--text-secondary)', fontSize: '0.88rem', padding: '14px 0' }}>
+            {gridTab === 'bookmarks'
+              ? 'No bookmarked posts yet. Tap the bookmark icon on any video or photo in the feed to save it here.'
+              : 'You have not uploaded any posts in this category yet. Enter a challenge to showcase your work here!'}
+          </p>
+        ) : (
+          <div className="cq-media-grid">
+            {gridItems.map((s) => {
+              const canManage = s.authorId === profile.uid || isAdmin;
+              return (
+                <div key={s.id} className="cq-media-tile">
+                  <div style={{ position: 'relative', aspectRatio: '3 / 4', background: '#05050b' }}>
+                    {s.mediaType === 'video' && s.videoUrl ? (
+                      <video
+                        src={s.videoUrl}
+                        poster={s.posterDataUrl || undefined}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        style={{ width: '100%', height: '100%', objectFit: 'cover', background: '#000' }}
+                      />
+                    ) : (
+                      <img src={s.mediaDataUrl} alt={s.caption} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                    )}
+
+                    {/* Three-dot Menu on Every Uploaded Picture & Video */}
+                    <div style={{ position: 'absolute', top: 8, right: 8, zIndex: 12 }}>
+                      <PostActionMenu
+                        submission={s}
+                        canManage={canManage}
+                        isBookmarked={bookmarkedIds.has(s.id)}
+                        compact
+                        onEditCaption={onEditCaption}
+                        onDeletePost={onDeletePost}
+                        onShare={onShare}
+                        onToggleBookmark={onToggleBookmark}
+                      />
+                    </div>
+
+                    <div style={{ position: 'absolute', bottom: 8, left: 8, display: 'flex', gap: 5 }}>
+                      <span className="cq-pill muted" style={{ background: 'rgba(6,6,14,0.82)', fontSize: '0.66rem' }}>
+                        {s.mediaType === 'video' ? <Film size={10} /> : <Camera size={10} />}
+                        {s.mediaType === 'video' && s.videoDurationSec ? formatDuration(s.videoDurationSec) : s.category}
+                      </span>
+                    </div>
+                  </div>
+                  <div style={{ padding: 10 }}>
+                    {gridTab === 'bookmarks' && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectProfile(s.authorId)}
+                        style={{ fontSize: '0.74rem', color: 'var(--blue-400)', fontWeight: 700, marginBottom: 3, display: 'block' }}
+                      >
+                        @{s.authorHandle}
+                      </button>
+                    )}
+                    <div style={{ fontWeight: 700, fontSize: '0.84rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {s.challengeTitle}
+                    </div>
+                    <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: 3, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+                      {s.caption}
+                    </p>
+                    <div style={{ fontSize: '0.73rem', color: 'var(--blue-400)', marginTop: 6, display: 'flex', gap: 8, alignItems: 'center' }}>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                        <Heart size={11} /> {s.likeCount || 0}
+                      </span>
+                      <span>{s.voteCount || 0} votes</span>
+                      <span>{s.commentCount || 0} comments</span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Existing Game Achievements, Rankings & Invites */}
+      <div className="cq-grid-2">
         <div className="cq-card">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
             <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.15rem', display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Award size={18} color="#f5c542" /> Collectible Badges ({profile.badges?.length || 0}/{Object.keys(BADGE_CATALOG).length})
+              <Award size={18} color="#f5c542" /> Game Achievements ({profile.badges?.length || 0}/{Object.keys(BADGE_CATALOG).length})
             </h2>
             <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>Best Streak: {profile.longestStreak || 0}d</span>
           </div>
@@ -274,7 +462,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </div>
         </div>
 
-        {/* Friend Invitations + CloutQuest Pro Preview */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div className="cq-card">
             <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.12rem', display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
@@ -313,45 +500,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </button>
           </div>
         </div>
-      </div>
-
-      {/* User's Entries */}
-      <div className="cq-card">
-        <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.15rem', marginBottom: 12 }}>
-          Your Published Entries ({mySubmissions.length})
-        </h2>
-        {mySubmissions.length === 0 ? (
-          <p style={{ color: 'var(--text-secondary)', fontSize: '0.88rem' }}>
-            You haven&apos;t uploaded a challenge entry yet. Enter any challenge to showcase your work here.
-          </p>
-        ) : (
-          <div className="cq-grid-3">
-            {mySubmissions.map((s) => (
-              <div key={s.id} style={{ borderRadius: 14, overflow: 'hidden', border: '1px solid rgba(255,255,255,0.1)', background: '#0a0a14' }}>
-                {s.mediaType === 'video' && s.videoUrl ? (
-                  <video
-                    src={s.videoUrl}
-                    poster={s.posterDataUrl || undefined}
-                    controls
-                    playsInline
-                    preload="metadata"
-                    style={{ width: '100%', height: 220, objectFit: 'cover', background: '#000' }}
-                  />
-                ) : (
-                  <img src={s.mediaDataUrl} alt={s.caption} style={{ width: '100%', height: 190, objectFit: 'cover' }} />
-                )}
-                <div style={{ padding: 12 }}>
-                  <span className="cq-pill purple">{s.category}</span>
-                  <div style={{ fontWeight: 700, marginTop: 6, fontSize: '0.9rem' }}>{s.challengeTitle}</div>
-                  <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: 4 }}>{s.caption}</p>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--blue-400)', marginTop: 8 }}>
-                    {s.likeCount} likes • {s.voteCount} votes • {s.commentCount} comments
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
       </div>
     </section>
   );

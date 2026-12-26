@@ -1,13 +1,10 @@
 -- ============================================================================
--- CloutQuest — Supabase Storage + PostgreSQL Setup Script (Idempotent)
--- Uses Firebase Auth Third-Party JWT verification (auth.jwt() ->> 'sub')
--- Supports default Firebase JWTs (which omit a custom "role" claim and run as
--- Postgres role `anon` after Supabase cryptographically verifies the RS256 JWT)
--- Safe to run in Supabase Dashboard -> SQL Editor -> New Query -> Run
+-- CloutQuest — Full Supabase Storage + Social PostgreSQL Schema (Idempotent)
+-- Uses Firebase Auth Third-Party JWT verification (iss/aud/sub)
+-- Safe to run multiple times in Supabase Dashboard -> SQL Editor -> New Query
 -- ============================================================================
 
--- 1. Create public-read Storage bucket for CloutQuest videos & thumbnails
---    (50 MB max per direct upload on Free Tier; MP4, MOV/HEVC, JPEG, WebP)
+-- 1. Storage bucket for CloutQuest videos & thumbnails (50 MB direct free cap)
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 VALUES (
   'cloutquest-videos',
@@ -53,7 +50,7 @@ AS $$
      AND coalesce((auth.jwt() ->> 'email_verified')::boolean, false) = true;
 $$;
 
--- 3. Storage RLS Policies (scoped strictly to each verified Firebase user's UID folder)
+-- 3. Storage RLS Policies (each user can upload/update/delete strictly inside <uid>/...)
 DROP POLICY IF EXISTS "cloutquest_videos_public_read" ON storage.objects;
 CREATE POLICY "cloutquest_videos_public_read"
   ON storage.objects FOR SELECT
@@ -98,7 +95,7 @@ CREATE POLICY "cloutquest_videos_auth_delete"
     )
   );
 
--- 4. Permanent Video Entries table (Explore / Discovery Feed)
+-- 4. Permanent Video Entries table (Explore / For You / Following Feed)
 CREATE TABLE IF NOT EXISTS public.video_entries (
   id text PRIMARY KEY,
   challenge_id text NOT NULL,
@@ -130,6 +127,8 @@ CREATE TABLE IF NOT EXISTS public.video_entries (
 
 CREATE INDEX IF NOT EXISTS idx_video_entries_status_created
   ON public.video_entries (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_video_entries_author
+  ON public.video_entries (author_id, created_at DESC);
 
 ALTER TABLE public.video_entries ENABLE ROW LEVEL SECURITY;
 
@@ -168,6 +167,35 @@ CREATE POLICY "video_entries_delete"
     public.cq_is_firebase_user()
     AND (author_id = public.cq_uid() OR public.cq_is_owner())
   );
+
+-- Safe Author-Only Caption Edit RPC (prevents tampering with like/vote/status counters)
+CREATE OR REPLACE FUNCTION public.update_video_caption(p_entry_id text, p_caption text)
+RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+  v_clean text;
+  v_updated integer;
+BEGIN
+  IF NOT public.cq_is_firebase_user() THEN
+    RAISE EXCEPTION 'Authentication required';
+  END IF;
+  v_clean := btrim(coalesce(p_caption, ''));
+  IF char_length(v_clean) < 2 OR char_length(v_clean) > 280 THEN
+    RAISE EXCEPTION 'Caption must be between 2 and 280 characters';
+  END IF;
+  UPDATE public.video_entries
+  SET caption = v_clean
+  WHERE id = p_entry_id
+    AND (author_id = public.cq_uid() OR public.cq_is_owner());
+  GET DIAGNOSTICS v_updated = ROW_COUNT;
+  IF v_updated = 0 THEN
+    RAISE EXCEPTION 'Not authorized or post not found';
+  END IF;
+  RETURN v_clean;
+END;
+$$;
 
 -- 5. Video Likes (1 like per user per video + atomic counter trigger)
 CREATE TABLE IF NOT EXISTS public.video_likes (
@@ -219,7 +247,7 @@ CREATE TRIGGER trg_video_likes_sync
   AFTER INSERT OR DELETE ON public.video_likes
   FOR EACH ROW EXECUTE FUNCTION public.cq_sync_video_likes();
 
--- 6. Anti-Bot Verified Video Votes (1 vote per user, no self-voting, atomic counter)
+-- 6. Anti-Bot Verified Video Votes
 CREATE TABLE IF NOT EXISTS public.video_votes (
   entry_id text NOT NULL REFERENCES public.video_entries(id) ON DELETE CASCADE,
   voter_id text NOT NULL,
@@ -264,7 +292,7 @@ CREATE TRIGGER trg_video_votes_sync
   AFTER INSERT ON public.video_votes
   FOR EACH ROW EXECUTE FUNCTION public.cq_sync_video_votes();
 
--- 7. Video Comments (public read, verified Firebase user insert, atomic counter)
+-- 7. Video Comments
 CREATE TABLE IF NOT EXISTS public.video_comments (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   entry_id text NOT NULL REFERENCES public.video_entries(id) ON DELETE CASCADE,
@@ -320,7 +348,7 @@ CREATE TRIGGER trg_video_comments_sync
   AFTER INSERT OR DELETE ON public.video_comments
   FOR EACH ROW EXECUTE FUNCTION public.cq_sync_video_comments();
 
--- 8. Video Content Reports (private to reporter & verified owner admin)
+-- 8. Video Content Reports
 CREATE TABLE IF NOT EXISTS public.video_reports (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   target_type text NOT NULL CHECK (target_type IN ('submission', 'comment')),
@@ -355,7 +383,7 @@ CREATE POLICY "video_reports_owner_update"
   USING (public.cq_is_owner())
   WITH CHECK (public.cq_is_owner());
 
--- 9. Atomic Share Counter RPC (callable safely without exposing UPDATE on video_entries)
+-- 9. Atomic Share Counter RPC
 CREATE OR REPLACE FUNCTION public.increment_video_share(p_entry_id text)
 RETURNS void
 LANGUAGE sql
@@ -366,14 +394,184 @@ AS $$
   WHERE id = p_entry_id AND status = 'active';
 $$;
 
--- 10. Explicit Table & Function Grants (Row Level Security strictly enforces verified Firebase JWTs!)
+-- 10. Searchable Social User Profiles (synced with CloutQuest Google Accounts)
+CREATE TABLE IF NOT EXISTS public.user_profiles (
+  uid text PRIMARY KEY,
+  display_name text NOT NULL CHECK (char_length(display_name) BETWEEN 1 AND 60),
+  handle text NOT NULL CHECK (char_length(handle) BETWEEN 3 AND 24),
+  bio text NOT NULL DEFAULT 'Ready to dominate CloutQuest challenges.' CHECK (char_length(bio) <= 240),
+  favorite_category text NOT NULL DEFAULT 'Creativity',
+  avatar_url text NOT NULL DEFAULT '',
+  banner_theme text NOT NULL DEFAULT 'obsidian-purple',
+  xp integer NOT NULL DEFAULT 100 CHECK (xp >= 0),
+  weekly_xp integer NOT NULL DEFAULT 100 CHECK (weekly_xp >= 0),
+  level integer NOT NULL DEFAULT 2 CHECK (level >= 1),
+  rank_title text NOT NULL DEFAULT 'Rookie Contender',
+  streak_count integer NOT NULL DEFAULT 0 CHECK (streak_count >= 0),
+  longest_streak integer NOT NULL DEFAULT 0 CHECK (longest_streak >= 0),
+  badges text[] NOT NULL DEFAULT ARRAY['founder-member'],
+  battle_wins integer NOT NULL DEFAULT 0 CHECK (battle_wins >= 0),
+  battle_losses integer NOT NULL DEFAULT 0 CHECK (battle_losses >= 0),
+  is_admin boolean NOT NULL DEFAULT false,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_profiles_handle ON public.user_profiles (lower(handle));
+CREATE INDEX IF NOT EXISTS idx_user_profiles_name ON public.user_profiles (lower(display_name));
+
+ALTER TABLE public.user_profiles ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "user_profiles_public_read" ON public.user_profiles;
+CREATE POLICY "user_profiles_public_read"
+  ON public.user_profiles FOR SELECT
+  TO anon, authenticated
+  USING (true);
+
+DROP POLICY IF EXISTS "user_profiles_upsert_own" ON public.user_profiles;
+CREATE POLICY "user_profiles_upsert_own"
+  ON public.user_profiles FOR INSERT
+  TO anon, authenticated
+  WITH CHECK (public.cq_is_firebase_user() AND uid = public.cq_uid());
+
+DROP POLICY IF EXISTS "user_profiles_update_own" ON public.user_profiles;
+CREATE POLICY "user_profiles_update_own"
+  ON public.user_profiles FOR UPDATE
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND uid = public.cq_uid())
+  WITH CHECK (public.cq_is_firebase_user() AND uid = public.cq_uid());
+
+-- 11. Permanent Following System (Instagram / TikTok Social Graph)
+CREATE TABLE IF NOT EXISTS public.user_follows (
+  follower_id text NOT NULL,
+  following_id text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (follower_id, following_id),
+  CHECK (follower_id <> following_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_follows_follower ON public.user_follows (follower_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_user_follows_following ON public.user_follows (following_id, created_at DESC);
+
+ALTER TABLE public.user_follows ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "user_follows_public_read" ON public.user_follows;
+CREATE POLICY "user_follows_public_read"
+  ON public.user_follows FOR SELECT
+  TO anon, authenticated
+  USING (true);
+
+DROP POLICY IF EXISTS "user_follows_insert_own" ON public.user_follows;
+CREATE POLICY "user_follows_insert_own"
+  ON public.user_follows FOR INSERT
+  TO anon, authenticated
+  WITH CHECK (
+    public.cq_is_firebase_user()
+    AND follower_id = public.cq_uid()
+    AND follower_id <> following_id
+  );
+
+DROP POLICY IF EXISTS "user_follows_delete_own" ON public.user_follows;
+CREATE POLICY "user_follows_delete_own"
+  ON public.user_follows FOR DELETE
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND follower_id = public.cq_uid());
+
+-- 12. Persistent Bookmarks (Supports both Pictures and Videos)
+CREATE TABLE IF NOT EXISTS public.post_bookmarks (
+  user_id text NOT NULL,
+  post_id text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, post_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_post_bookmarks_user ON public.post_bookmarks (user_id, created_at DESC);
+
+ALTER TABLE public.post_bookmarks ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "post_bookmarks_read_own" ON public.post_bookmarks;
+CREATE POLICY "post_bookmarks_read_own"
+  ON public.post_bookmarks FOR SELECT
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND user_id = public.cq_uid());
+
+DROP POLICY IF EXISTS "post_bookmarks_insert_own" ON public.post_bookmarks;
+CREATE POLICY "post_bookmarks_insert_own"
+  ON public.post_bookmarks FOR INSERT
+  TO anon, authenticated
+  WITH CHECK (public.cq_is_firebase_user() AND user_id = public.cq_uid());
+
+DROP POLICY IF EXISTS "post_bookmarks_delete_own" ON public.post_bookmarks;
+CREATE POLICY "post_bookmarks_delete_own"
+  ON public.post_bookmarks FOR DELETE
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND user_id = public.cq_uid());
+
+-- 13. Real-Time Social & Game Notifications (Followers, Likes, Comments, Mentions, Game Invites)
+CREATE TABLE IF NOT EXISTS public.user_notifications (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id text NOT NULL,
+  actor_id text NOT NULL,
+  actor_name text NOT NULL CHECK (char_length(actor_name) BETWEEN 1 AND 60),
+  actor_handle text NOT NULL DEFAULT '',
+  actor_avatar text NOT NULL DEFAULT '',
+  type text NOT NULL CHECK (type IN (
+    'follow', 'like', 'comment', 'mention', 'game_invite',
+    'vote', 'battle', 'team', 'streak', 'welcome', 'admin'
+  )),
+  message text NOT NULL CHECK (char_length(message) BETWEEN 1 AND 260),
+  target_id text NOT NULL DEFAULT '',
+  read boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_notifications_user
+  ON public.user_notifications (user_id, created_at DESC);
+
+ALTER TABLE public.user_notifications ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "user_notifications_read_own" ON public.user_notifications;
+CREATE POLICY "user_notifications_read_own"
+  ON public.user_notifications FOR SELECT
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND user_id = public.cq_uid());
+
+DROP POLICY IF EXISTS "user_notifications_insert_actor" ON public.user_notifications;
+CREATE POLICY "user_notifications_insert_actor"
+  ON public.user_notifications FOR INSERT
+  TO anon, authenticated
+  WITH CHECK (
+    public.cq_is_firebase_user()
+    AND actor_id = public.cq_uid()
+    AND user_id <> public.cq_uid()
+    AND read = false
+  );
+
+DROP POLICY IF EXISTS "user_notifications_update_own" ON public.user_notifications;
+CREATE POLICY "user_notifications_update_own"
+  ON public.user_notifications FOR UPDATE
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND user_id = public.cq_uid())
+  WITH CHECK (public.cq_is_firebase_user() AND user_id = public.cq_uid());
+
+DROP POLICY IF EXISTS "user_notifications_delete_own" ON public.user_notifications;
+CREATE POLICY "user_notifications_delete_own"
+  ON public.user_notifications FOR DELETE
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND user_id = public.cq_uid());
+
+-- 14. Explicit Grants (Row Level Security enforces verified Firebase JWTs on every write!)
 GRANT USAGE ON SCHEMA public TO anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.video_entries TO anon, authenticated;
 GRANT SELECT, INSERT, DELETE ON public.video_likes TO anon, authenticated;
 GRANT SELECT, INSERT ON public.video_votes TO anon, authenticated;
 GRANT SELECT, INSERT, DELETE ON public.video_comments TO anon, authenticated;
 GRANT SELECT, INSERT, UPDATE ON public.video_reports TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE ON public.user_profiles TO anon, authenticated;
+GRANT SELECT, INSERT, DELETE ON public.user_follows TO anon, authenticated;
+GRANT SELECT, INSERT, DELETE ON public.post_bookmarks TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.user_notifications TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.increment_video_share(text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.update_video_caption(text, text) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.cq_is_firebase_user() TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.cq_uid() TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.cq_is_owner() TO anon, authenticated;

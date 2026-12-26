@@ -105,6 +105,7 @@ export interface Submission {
   mediaType: 'photo' | 'video';
   mediaDataUrl?: string;
   videoUrl?: string;
+  storagePath?: string;
   posterDataUrl?: string;
   videoDurationSec?: number;
   videoMimeType?: string;
@@ -120,6 +121,12 @@ export interface Submission {
   commentCount: number;
   shareCount: number;
   status: 'active' | 'hidden';
+  createdAt: string;
+}
+
+export interface FollowEdge {
+  followerId: string;
+  followingId: string;
   createdAt: string;
 }
 
@@ -178,6 +185,11 @@ export interface NotificationItem {
   type: string;
   message: string;
   actorName: string;
+  actorId?: string;
+  actorHandle?: string;
+  actorAvatar?: string;
+  targetId?: string;
+  source?: 'supabase' | 'firestore';
   read: boolean;
   createdAt: string;
 }

@@ -6,16 +6,20 @@ interface LeaderboardViewProps {
   profiles: PublicProfile[];
   teams: Team[];
   followingIds: Set<string>;
+  followerCounts: Record<string, number>;
   currentUserId?: string;
   onFollow: (targetUid: string) => Promise<void>;
+  onSelectProfile: (uid: string) => void;
 }
 
 export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
   profiles,
   teams,
   followingIds,
+  followerCounts,
   currentUserId,
   onFollow,
+  onSelectProfile,
 }) => {
   const [board, setBoard] = useState<'global' | 'weekly' | 'teams'>('global');
 
@@ -103,6 +107,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
             const isOwn = currentUserId === p.uid;
             const isFollowing = followingIds.has(p.uid);
             const score = board === 'weekly' ? p.weeklyXp || 0 : p.xp || 0;
+            const followers = followerCounts[p.uid] ?? p.followersCount ?? 0;
             return (
               <div
                 key={p.uid}
@@ -115,7 +120,11 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                   borderColor: idx === 0 ? 'rgba(245,197,66,0.55)' : undefined,
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+                <button
+                  type="button"
+                  onClick={() => onSelectProfile(p.uid)}
+                  style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, textAlign: 'left', flex: 1 }}
+                >
                   <div
                     style={{
                       width: 36,
@@ -125,6 +134,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                       placeItems: 'center',
                       fontFamily: 'var(--font-display)',
                       fontWeight: 700,
+                      flexShrink: 0,
                       background:
                         idx === 0
                           ? 'rgba(245,197,66,0.24)'
@@ -154,10 +164,10 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                       )}
                     </div>
                     <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                      @{p.handle} • {p.rankTitle} • {p.entriesCount || 0} drops • {p.battleWins || 0}W/{p.battleLosses || 0}L
+                      <span style={{ color: 'var(--blue-400)' }}>@{p.handle}</span> • {followers} {followers === 1 ? 'follower' : 'followers'} • {p.battleWins || 0}W/{p.battleLosses || 0}L
                     </div>
                   </div>
-                </div>
+                </button>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
                   <div style={{ textAlign: 'right' }}>
@@ -170,7 +180,8 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                   </div>
                   {!isOwn && (
                     <button
-                      className="btn-ghost"
+                      type="button"
+                      className={isFollowing ? 'btn-ghost' : 'btn-glow'}
                       style={{ padding: '7px 11px', fontSize: '0.78rem' }}
                       onClick={() => onFollow(p.uid)}
                     >
