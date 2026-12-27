@@ -1,5 +1,17 @@
 import { auth } from './firebase';
-import { CommentItem, FollowEdge, NotificationItem, PublicProfile, Submission } from './types';
+import {
+  AdSettings,
+  AdTelemetryDailyRow,
+  BusinessCampaign,
+  CommentItem,
+  DEFAULT_AD_SETTINGS,
+  DirectMessage,
+  FollowEdge,
+  NotificationItem,
+  PublicProfile,
+  Submission,
+  UserCosmetics,
+} from './types';
 
 // Public, non-secret Supabase client configuration for CloutQuest
 export const SUPABASE_URL = 'https://vnclthqfcecbvexfglye.supabase.co';
@@ -751,3 +763,586 @@ export async function markSupabaseNotificationsRead(): Promise<void> {
     true
   ).catch(() => {});
 }
+
+// ================== ADVERTISING, CAMPAIGNS & VERIFIED REVENUE ==================
+
+interface AdSettingsRow {
+  id: string;
+  test_mode: boolean;
+  adsense_publisher_id: string;
+  adsense_feed_slot: string;
+  adsense_video_slot: string;
+  adsense_sidebar_slot: string;
+  admob_ios_app_id: string;
+  admob_android_app_id: string;
+  admob_ios_rewarded_unit: string;
+  admob_android_rewarded_unit: string;
+  admob_ios_native_unit: string;
+  admob_android_native_unit: string;
+  feed_ad_interval: number;
+  enable_feed_ads: boolean;
+  enable_video_ads: boolean;
+  enable_sidebar_ads: boolean;
+  enable_rewarded_ads: boolean;
+  campaign_daily_price_cents: number;
+  campaign_min_days: number;
+  campaign_max_days: number;
+  updated_at?: string;
+}
+
+function rowToAdSettings(r: AdSettingsRow): AdSettings {
+  return {
+    id: r.id || 'global',
+    testMode: r.test_mode !== false,
+    adsensePublisherId: r.adsense_publisher_id || '',
+    adsenseFeedSlot: r.adsense_feed_slot || '',
+    adsenseVideoSlot: r.adsense_video_slot || '',
+    adsenseSidebarSlot: r.adsense_sidebar_slot || '',
+    admobIosAppId: r.admob_ios_app_id || '',
+    admobAndroidAppId: r.admob_android_app_id || '',
+    admobIosRewardedUnit: r.admob_ios_rewarded_unit || '',
+    admobAndroidRewardedUnit: r.admob_android_rewarded_unit || '',
+    admobIosNativeUnit: r.admob_ios_native_unit || '',
+    admobAndroidNativeUnit: r.admob_android_native_unit || '',
+    feedAdInterval: Math.min(10, Math.max(6, Number(r.feed_ad_interval) || 7)),
+    enableFeedAds: r.enable_feed_ads !== false,
+    enableVideoAds: r.enable_video_ads !== false,
+    enableSidebarAds: r.enable_sidebar_ads !== false,
+    enableRewardedAds: r.enable_rewarded_ads !== false,
+    campaignDailyPriceCents: Math.max(100, Number(r.campaign_daily_price_cents) || 1500),
+    campaignMinDays: Math.max(1, Number(r.campaign_min_days) || 3),
+    campaignMaxDays: Math.min(180, Math.max(1, Number(r.campaign_max_days) || 30)),
+    updatedAt: r.updated_at,
+  };
+}
+
+export async function fetchAdSettings(): Promise<AdSettings> {
+  try {
+    const rows = await sbJson<AdSettingsRow[]>('/rest/v1/ad_settings?id=eq.global&limit=1');
+    if (Array.isArray(rows) && rows.length > 0) return rowToAdSettings(rows[0]);
+  } catch {
+    // Graceful fallback before SQL migration is applied
+  }
+  return { ...DEFAULT_AD_SETTINGS };
+}
+
+export async function saveAdSettings(settings: AdSettings): Promise<AdSettings> {
+  const interval = Math.min(10, Math.max(6, Math.round(Number(settings.feedAdInterval) || 7)));
+  const minDays = Math.min(90, Math.max(1, Math.round(Number(settings.campaignMinDays) || 3)));
+  const maxDays = Math.min(180, Math.max(minDays, Math.round(Number(settings.campaignMaxDays) || 30)));
+  const priceCents = Math.min(1_000_000, Math.max(100, Math.round(Number(settings.campaignDailyPriceCents) || 1500)));
+
+  const rows = await sbJson<AdSettingsRow[]>(
+    '/rest/v1/ad_settings?on_conflict=id',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates,return=representation',
+      },
+      body: JSON.stringify({
+        id: 'global',
+        test_mode: Boolean(settings.testMode),
+        adsense_publisher_id: settings.adsensePublisherId.trim().slice(0, 64),
+        adsense_feed_slot: settings.adsenseFeedSlot.trim().slice(0, 64),
+        adsense_video_slot: settings.adsenseVideoSlot.trim().slice(0, 64),
+        adsense_sidebar_slot: settings.adsenseSidebarSlot.trim().slice(0, 64),
+        admob_ios_app_id: settings.admobIosAppId.trim().slice(0, 80),
+        admob_android_app_id: settings.admobAndroidAppId.trim().slice(0, 80),
+        admob_ios_rewarded_unit: settings.admobIosRewardedUnit.trim().slice(0, 80),
+        admob_android_rewarded_unit: settings.admobAndroidRewardedUnit.trim().slice(0, 80),
+        admob_ios_native_unit: settings.admobIosNativeUnit.trim().slice(0, 80),
+        admob_android_native_unit: settings.admobAndroidNativeUnit.trim().slice(0, 80),
+        feed_ad_interval: interval,
+        enable_feed_ads: Boolean(settings.enableFeedAds),
+        enable_video_ads: Boolean(settings.enableVideoAds),
+        enable_sidebar_ads: Boolean(settings.enableSidebarAds),
+        enable_rewarded_ads: Boolean(settings.enableRewardedAds),
+        campaign_daily_price_cents: priceCents,
+        campaign_min_days: minDays,
+        campaign_max_days: maxDays,
+        updated_at: new Date().toISOString(),
+      }),
+    },
+    true
+  );
+  return Array.isArray(rows) && rows.length > 0 ? rowToAdSettings(rows[0]) : settings;
+}
+
+interface BusinessCampaignRow {
+  id: string;
+  advertiser_uid: string;
+  business_name: string;
+  contact_email: string;
+  headline: string;
+  body: string;
+  cta_text: string;
+  target_url: string;
+  media_type: 'photo' | 'video';
+  media_url: string;
+  storage_path: string;
+  placement: 'feed' | 'video_interstitial' | 'sidebar';
+  duration_days: number;
+  price_cents: number;
+  payment_status: 'unpaid' | 'test_checkout' | 'paid' | 'refunded';
+  stripe_session_id: string;
+  approval_status: 'pending_review' | 'approved' | 'rejected' | 'paused' | 'completed';
+  impressions: number;
+  clicks: number;
+  starts_at?: string;
+  ends_at?: string;
+  created_at: string;
+}
+
+function rowToBusinessCampaign(r: BusinessCampaignRow): BusinessCampaign {
+  return {
+    id: r.id,
+    advertiserUid: r.advertiser_uid,
+    businessName: r.business_name,
+    contactEmail: r.contact_email,
+    headline: r.headline,
+    body: r.body,
+    ctaText: r.cta_text || 'Learn More',
+    targetUrl: r.target_url,
+    mediaType: r.media_type === 'video' ? 'video' : 'photo',
+    mediaUrl: r.media_url,
+    storagePath: r.storage_path || '',
+    placement: r.placement || 'feed',
+    durationDays: Number(r.duration_days) || 3,
+    priceCents: Number(r.price_cents) || 0,
+    paymentStatus: r.payment_status || 'unpaid',
+    stripeSessionId: r.stripe_session_id || '',
+    approvalStatus: r.approval_status || 'pending_review',
+    impressions: Number(r.impressions) || 0,
+    clicks: Number(r.clicks) || 0,
+    startsAt: r.starts_at,
+    endsAt: r.ends_at,
+    createdAt: r.created_at,
+  };
+}
+
+export async function fetchActiveBusinessCampaigns(): Promise<BusinessCampaign[]> {
+  try {
+    const rows = await sbJson<BusinessCampaignRow[]>(
+      '/rest/v1/business_campaigns?approval_status=eq.approved&order=created_at.desc&limit=50'
+    );
+    const now = Date.now();
+    return Array.isArray(rows)
+      ? rows
+          .map(rowToBusinessCampaign)
+          .filter((c) => !c.endsAt || new Date(c.endsAt).getTime() > now)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchAllBusinessCampaigns(ownerOrMyUid?: string, isOwner = false): Promise<BusinessCampaign[]> {
+  if (!auth.currentUser) return [];
+  const filter = isOwner ? '' : `&advertiser_uid=eq.${encodeURIComponent(ownerOrMyUid || auth.currentUser.uid)}`;
+  const rows = await sbJson<BusinessCampaignRow[]>(
+    `/rest/v1/business_campaigns?order=created_at.desc&limit=100${filter}`,
+    {},
+    true
+  ).catch(() => []);
+  return Array.isArray(rows) ? rows.map(rowToBusinessCampaign) : [];
+}
+
+export async function uploadBusinessCampaignMedia(
+  file: File,
+  mediaType: 'photo' | 'video'
+): Promise<{ mediaUrl: string; storagePath: string }> {
+  if (!auth.currentUser) throw new Error('Please sign in with Google first.');
+  if (file.size > SUPABASE_DIRECT_MAX_BYTES) {
+    throw new Error('Creative file exceeds the 49 MB direct upload limit. Please trim or compress it slightly.');
+  }
+  const id = randomPostId();
+  const ext =
+    mediaType === 'video'
+      ? file.type === 'video/quicktime' || /\.mov$/i.test(file.name)
+        ? 'mov'
+        : 'mp4'
+      : file.type === 'image/webp'
+      ? 'webp'
+      : 'jpg';
+  const contentType =
+    mediaType === 'video'
+      ? ext === 'mov'
+        ? 'video/quicktime'
+        : 'video/mp4'
+      : ext === 'webp'
+      ? 'image/webp'
+      : 'image/jpeg';
+
+  const objectPath = `${auth.currentUser.uid}/ad_${id}.${ext}`;
+  const authHeaders = await getSupabaseAuthHeaders(true);
+  const uploadRes = await fetch(`${SUPABASE_URL}/storage/v1/object/${VIDEO_BUCKET}/${objectPath}`, {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'Content-Type': contentType,
+      'x-upsert': 'true',
+      'cache-control': '31536000',
+    },
+    body: file,
+  });
+  if (!uploadRes.ok) {
+    const errText = await uploadRes.text().catch(() => '');
+    throw new Error(errText || `Creative upload failed (HTTP ${uploadRes.status}).`);
+  }
+  return { mediaUrl: getPublicStorageUrl(objectPath), storagePath: objectPath };
+}
+
+export async function submitBusinessCampaign(payload: {
+  businessName: string;
+  contactEmail: string;
+  headline: string;
+  body: string;
+  ctaText: string;
+  targetUrl: string;
+  mediaType: 'photo' | 'video';
+  mediaUrl: string;
+  storagePath: string;
+  placement: 'feed' | 'video_interstitial' | 'sidebar';
+  durationDays: number;
+  priceCents: number;
+  paymentStatus: 'unpaid' | 'test_checkout';
+  stripeSessionId?: string;
+}): Promise<BusinessCampaign> {
+  if (!auth.currentUser) throw new Error('Please sign in with Google first.');
+  const id = `camp_${randomPostId()}`;
+  const rows = await sbJson<BusinessCampaignRow[]>(
+    '/rest/v1/business_campaigns',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Prefer: 'return=representation',
+      },
+      body: JSON.stringify({
+        id,
+        advertiser_uid: auth.currentUser.uid,
+        business_name: payload.businessName.trim().slice(0, 80),
+        contact_email: payload.contactEmail.trim().slice(0, 120),
+        headline: payload.headline.trim().slice(0, 90),
+        body: payload.body.trim().slice(0, 220),
+        cta_text: (payload.ctaText || 'Learn More').trim().slice(0, 30),
+        target_url: payload.targetUrl.trim().slice(0, 300),
+        media_type: payload.mediaType,
+        media_url: payload.mediaUrl,
+        storage_path: payload.storagePath,
+        placement: payload.placement,
+        duration_days: payload.durationDays,
+        price_cents: payload.priceCents,
+        payment_status: payload.paymentStatus,
+        stripe_session_id: payload.stripeSessionId || '',
+        approval_status: 'pending_review',
+        impressions: 0,
+        clicks: 0,
+      }),
+    },
+    true
+  );
+  if (!Array.isArray(rows) || rows.length === 0) {
+    throw new Error('Campaign could not be saved.');
+  }
+  return rowToBusinessCampaign(rows[0]);
+}
+
+export async function updateBusinessCampaignAdmin(
+  id: string,
+  updates: {
+    approvalStatus?: BusinessCampaign['approvalStatus'];
+    paymentStatus?: BusinessCampaign['paymentStatus'];
+    priceCents?: number;
+    durationDays?: number;
+    startsAt?: string;
+    endsAt?: string;
+  }
+): Promise<void> {
+  const body: Record<string, unknown> = {};
+  if (updates.approvalStatus !== undefined) body.approval_status = updates.approvalStatus;
+  if (updates.paymentStatus !== undefined) body.payment_status = updates.paymentStatus;
+  if (updates.priceCents !== undefined) body.price_cents = updates.priceCents;
+  if (updates.durationDays !== undefined) body.duration_days = updates.durationDays;
+  if (updates.startsAt !== undefined) body.starts_at = updates.startsAt;
+  if (updates.endsAt !== undefined) body.ends_at = updates.endsAt;
+
+  await sbJson(
+    `/rest/v1/business_campaigns?id=eq.${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+    true
+  );
+}
+
+export async function deleteBusinessCampaign(campaign: BusinessCampaign): Promise<void> {
+  if (campaign.storagePath) {
+    await deleteSupabaseStorageObject(campaign.storagePath);
+  }
+  await sbJson(`/rest/v1/business_campaigns?id=eq.${encodeURIComponent(campaign.id)}`, { method: 'DELETE' }, true);
+}
+
+export async function recordCampaignMetric(id: string, kind: 'impression' | 'click'): Promise<void> {
+  await sbJson(
+    '/rest/v1/rpc/increment_campaign_metric',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ p_id: id, p_kind: kind }),
+    },
+    false
+  ).catch(() => {});
+}
+
+export async function recordAdTelemetry(
+  network: 'adsense' | 'admob' | 'business_sponsored' | 'rewarded' | 'test',
+  placement: 'feed' | 'video_interstitial' | 'sidebar' | 'rewarded',
+  event: 'request' | 'impression' | 'click'
+): Promise<void> {
+  await sbJson(
+    '/rest/v1/rpc/record_ad_event',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ p_network: network, p_placement: placement, p_event: event }),
+    },
+    false
+  ).catch(() => {});
+}
+
+export async function fetchAdTelemetryDaily(): Promise<AdTelemetryDailyRow[]> {
+  if (!auth.currentUser) return [];
+  const rows = await sbJson<
+    {
+      day: string;
+      network: AdTelemetryDailyRow['network'];
+      placement: string;
+      requests: number;
+      impressions: number;
+      clicks: number;
+      verified_revenue_cents: number;
+      report_source?: string;
+    }[]
+  >('/rest/v1/ad_telemetry_daily?order=day.desc&limit=180', {}, true).catch(() => []);
+  if (!Array.isArray(rows)) return [];
+  return rows.map((r) => ({
+    day: r.day,
+    network: r.network,
+    placement: r.placement,
+    requests: Number(r.requests) || 0,
+    impressions: Number(r.impressions) || 0,
+    clicks: Number(r.clicks) || 0,
+    verifiedRevenueCents: Number(r.verified_revenue_cents) || 0,
+    reportSource: r.report_source || '',
+  }));
+}
+
+export async function upsertVerifiedNetworkRevenue(payload: {
+  day: string;
+  network: 'adsense' | 'admob';
+  placement: 'feed' | 'video_interstitial' | 'sidebar' | 'rewarded';
+  verifiedRevenueCents: number;
+  reportSource: string;
+}): Promise<void> {
+  await sbJson(
+    '/rest/v1/ad_telemetry_daily?on_conflict=day,network,placement',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates',
+      },
+      body: JSON.stringify({
+        day: payload.day,
+        network: payload.network,
+        placement: payload.placement,
+        verified_revenue_cents: Math.max(0, Math.round(payload.verifiedRevenueCents)),
+        report_source: payload.reportSource.trim().slice(0, 100),
+      }),
+    },
+    true
+  );
+}
+
+// ================== VOLUNTARY REWARDED COSMETICS ==================
+
+interface UserCosmeticsRow {
+  uid: string;
+  unlocked_items: string[];
+  equipped_frame: string;
+  equipped_badge: string;
+  equipped_aura: string;
+  rewarded_views_count: number;
+  last_reward_at?: string;
+  updated_at?: string;
+}
+
+function rowToCosmetics(r: UserCosmeticsRow): UserCosmetics {
+  return {
+    uid: r.uid,
+    unlockedItems: Array.isArray(r.unlocked_items) ? r.unlocked_items : [],
+    equippedFrame: r.equipped_frame || '',
+    equippedBadge: r.equipped_badge || '',
+    equippedAura: r.equipped_aura || '',
+    rewardedViewsCount: Number(r.rewarded_views_count) || 0,
+    lastRewardAt: r.last_reward_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export async function fetchAllUserCosmetics(): Promise<Record<string, UserCosmetics>> {
+  try {
+    const rows = await sbJson<UserCosmeticsRow[]>('/rest/v1/user_cosmetics?limit=300');
+    const map: Record<string, UserCosmetics> = {};
+    if (Array.isArray(rows)) {
+      for (const r of rows) map[r.uid] = rowToCosmetics(r);
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+export async function saveMyUserCosmetics(cosmetics: UserCosmetics): Promise<UserCosmetics> {
+  if (!auth.currentUser) throw new Error('Please sign in with Google first.');
+  const rows = await sbJson<UserCosmeticsRow[]>(
+    '/rest/v1/user_cosmetics?on_conflict=uid',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates,return=representation',
+      },
+      body: JSON.stringify({
+        uid: auth.currentUser.uid,
+        unlocked_items: Array.from(new Set(cosmetics.unlockedItems || [])),
+        equipped_frame: cosmetics.equippedFrame || '',
+        equipped_badge: cosmetics.equippedBadge || '',
+        equipped_aura: cosmetics.equippedAura || '',
+        rewarded_views_count: Number(cosmetics.rewardedViewsCount) || 0,
+        last_reward_at: cosmetics.lastRewardAt || null,
+        updated_at: new Date().toISOString(),
+      }),
+    },
+    true
+  );
+  return Array.isArray(rows) && rows.length > 0 ? rowToCosmetics(rows[0]) : cosmetics;
+}
+
+// ================== 100% FREE DIRECT MESSAGING ==================
+
+interface DirectMessageRow {
+  id: string;
+  sender_id: string;
+  recipient_id: string;
+  body: string;
+  read: boolean;
+  created_at: string;
+}
+
+export async function fetchMyDirectMessages(): Promise<DirectMessage[]> {
+  if (!auth.currentUser) return [];
+  const uid = encodeURIComponent(auth.currentUser.uid);
+  const rows = await sbJson<DirectMessageRow[]>(
+    `/rest/v1/direct_messages?or=(sender_id.eq.${uid},recipient_id.eq.${uid})&order=created_at.asc&limit=400`,
+    {},
+    true
+  ).catch(() => []);
+  if (!Array.isArray(rows)) return [];
+  return rows.map((r) => ({
+    id: r.id,
+    senderId: r.sender_id,
+    recipientId: r.recipient_id,
+    body: r.body,
+    read: Boolean(r.read),
+    createdAt: r.created_at,
+  }));
+}
+
+export async function sendDirectMessage(recipientId: string, body: string): Promise<DirectMessage> {
+  if (!auth.currentUser) throw new Error('Please sign in with Google first.');
+  const clean = body.trim();
+  if (!clean || clean.length > 500) throw new Error('Message must be between 1 and 500 characters.');
+  if (recipientId === auth.currentUser.uid) throw new Error('You cannot message yourself.');
+  const rows = await sbJson<DirectMessageRow[]>(
+    '/rest/v1/direct_messages',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Prefer: 'return=representation',
+      },
+      body: JSON.stringify({
+        sender_id: auth.currentUser.uid,
+        recipient_id: recipientId,
+        body: clean,
+        read: false,
+      }),
+    },
+    true
+  );
+  if (!Array.isArray(rows) || rows.length === 0) throw new Error('Could not send message.');
+  const r = rows[0];
+  return {
+    id: r.id,
+    senderId: r.sender_id,
+    recipientId: r.recipient_id,
+    body: r.body,
+    read: Boolean(r.read),
+    createdAt: r.created_at,
+  };
+}
+
+export async function markDirectMessagesRead(senderId: string): Promise<void> {
+  if (!auth.currentUser) return;
+  const uid = encodeURIComponent(auth.currentUser.uid);
+  const from = encodeURIComponent(senderId);
+  await sbJson(
+    `/rest/v1/direct_messages?recipient_id=eq.${uid}&sender_id=eq.${from}&read=eq.false`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ read: true }),
+    },
+    true
+  ).catch(() => {});
+}
+
+// ================== REAL MONTHLY ACTIVE USERS (MAU) ==================
+
+export async function pingMonthlyActiveUser(): Promise<void> {
+  if (!auth.currentUser) return;
+  const month = new Date().toISOString().slice(0, 7); // YYYY-MM
+  await sbJson(
+    '/rest/v1/user_activity_pings?on_conflict=uid,active_month',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates',
+      },
+      body: JSON.stringify({
+        uid: auth.currentUser.uid,
+        active_month: month,
+        last_seen: new Date().toISOString(),
+      }),
+    },
+    true
+  ).catch(() => {});
+}
+
+export async function fetchMonthlyActiveUserCount(): Promise<number> {
+  if (!auth.currentUser) return 0;
+  const month = new Date().toISOString().slice(0, 7);
+  const rows = await sbJson<{ uid: string }[]>(
+    `/rest/v1/user_activity_pings?active_month=eq.${encodeURIComponent(month)}&select=uid`,
+    {},
+    true
+  ).catch(() => []);
+  return Array.isArray(rows) ? rows.length : 0;
+}
+

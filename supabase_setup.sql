@@ -575,3 +575,280 @@ GRANT EXECUTE ON FUNCTION public.update_video_caption(text, text) TO anon, authe
 GRANT EXECUTE ON FUNCTION public.cq_is_firebase_user() TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.cq_uid() TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.cq_is_owner() TO anon, authenticated;
+
+-- 15. Global Ad Network & Placement Controls (Owner-managed, public read)
+CREATE TABLE IF NOT EXISTS public.ad_settings (
+  id text PRIMARY KEY DEFAULT 'global',
+  test_mode boolean NOT NULL DEFAULT true,
+  adsense_publisher_id text NOT NULL DEFAULT '',
+  adsense_feed_slot text NOT NULL DEFAULT '',
+  adsense_video_slot text NOT NULL DEFAULT '',
+  adsense_sidebar_slot text NOT NULL DEFAULT '',
+  admob_ios_app_id text NOT NULL DEFAULT '',
+  admob_android_app_id text NOT NULL DEFAULT '',
+  admob_ios_rewarded_unit text NOT NULL DEFAULT '',
+  admob_android_rewarded_unit text NOT NULL DEFAULT '',
+  admob_ios_native_unit text NOT NULL DEFAULT '',
+  admob_android_native_unit text NOT NULL DEFAULT '',
+  feed_ad_interval integer NOT NULL DEFAULT 7 CHECK (feed_ad_interval BETWEEN 6 AND 10),
+  enable_feed_ads boolean NOT NULL DEFAULT true,
+  enable_video_ads boolean NOT NULL DEFAULT true,
+  enable_sidebar_ads boolean NOT NULL DEFAULT true,
+  enable_rewarded_ads boolean NOT NULL DEFAULT true,
+  campaign_daily_price_cents integer NOT NULL DEFAULT 1500 CHECK (campaign_daily_price_cents BETWEEN 100 AND 1000000),
+  campaign_min_days integer NOT NULL DEFAULT 3 CHECK (campaign_min_days BETWEEN 1 AND 90),
+  campaign_max_days integer NOT NULL DEFAULT 30 CHECK (campaign_max_days BETWEEN 1 AND 180),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+INSERT INTO public.ad_settings (id) VALUES ('global') ON CONFLICT (id) DO NOTHING;
+
+ALTER TABLE public.ad_settings ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "ad_settings_public_read" ON public.ad_settings;
+CREATE POLICY "ad_settings_public_read"
+  ON public.ad_settings FOR SELECT
+  TO anon, authenticated
+  USING (true);
+
+DROP POLICY IF EXISTS "ad_settings_owner_write" ON public.ad_settings;
+CREATE POLICY "ad_settings_owner_write"
+  ON public.ad_settings FOR ALL
+  TO anon, authenticated
+  USING (public.cq_is_owner())
+  WITH CHECK (public.cq_is_owner());
+
+-- 16. Business Sponsored Campaigns (Pictures & Videos + Stripe Checkout + Owner Approval)
+CREATE TABLE IF NOT EXISTS public.business_campaigns (
+  id text PRIMARY KEY,
+  advertiser_uid text NOT NULL,
+  business_name text NOT NULL CHECK (char_length(business_name) BETWEEN 2 AND 80),
+  contact_email text NOT NULL CHECK (char_length(contact_email) BETWEEN 4 AND 120),
+  headline text NOT NULL CHECK (char_length(headline) BETWEEN 3 AND 90),
+  body text NOT NULL CHECK (char_length(body) BETWEEN 6 AND 220),
+  cta_text text NOT NULL DEFAULT 'Learn More' CHECK (char_length(cta_text) BETWEEN 2 AND 30),
+  target_url text NOT NULL CHECK (target_url ~* '^https?://'),
+  media_type text NOT NULL CHECK (media_type IN ('photo', 'video')),
+  media_url text NOT NULL,
+  storage_path text NOT NULL DEFAULT '',
+  placement text NOT NULL DEFAULT 'feed' CHECK (placement IN ('feed', 'video_interstitial', 'sidebar')),
+  duration_days integer NOT NULL CHECK (duration_days BETWEEN 1 AND 180),
+  price_cents integer NOT NULL CHECK (price_cents >= 0),
+  payment_status text NOT NULL DEFAULT 'unpaid' CHECK (payment_status IN ('unpaid', 'test_checkout', 'paid', 'refunded')),
+  stripe_session_id text NOT NULL DEFAULT '',
+  approval_status text NOT NULL DEFAULT 'pending_review' CHECK (approval_status IN ('pending_review', 'approved', 'rejected', 'paused', 'completed')),
+  impressions integer NOT NULL DEFAULT 0 CHECK (impressions >= 0),
+  clicks integer NOT NULL DEFAULT 0 CHECK (clicks >= 0),
+  starts_at timestamptz,
+  ends_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_business_campaigns_status ON public.business_campaigns (approval_status, placement, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_business_campaigns_owner ON public.business_campaigns (advertiser_uid, created_at DESC);
+
+ALTER TABLE public.business_campaigns ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "business_campaigns_read" ON public.business_campaigns;
+CREATE POLICY "business_campaigns_read"
+  ON public.business_campaigns FOR SELECT
+  TO anon, authenticated
+  USING (
+    approval_status = 'approved'
+    OR (public.cq_is_firebase_user() AND advertiser_uid = public.cq_uid())
+    OR public.cq_is_owner()
+  );
+
+DROP POLICY IF EXISTS "business_campaigns_insert_own" ON public.business_campaigns;
+CREATE POLICY "business_campaigns_insert_own"
+  ON public.business_campaigns FOR INSERT
+  TO anon, authenticated
+  WITH CHECK (
+    public.cq_is_firebase_user()
+    AND advertiser_uid = public.cq_uid()
+    AND approval_status = 'pending_review'
+    AND payment_status IN ('unpaid', 'test_checkout')
+    AND impressions = 0
+    AND clicks = 0
+  );
+
+DROP POLICY IF EXISTS "business_campaigns_owner_update" ON public.business_campaigns;
+CREATE POLICY "business_campaigns_owner_update"
+  ON public.business_campaigns FOR UPDATE
+  TO anon, authenticated
+  USING (public.cq_is_owner())
+  WITH CHECK (public.cq_is_owner());
+
+DROP POLICY IF EXISTS "business_campaigns_owner_delete" ON public.business_campaigns;
+CREATE POLICY "business_campaigns_owner_delete"
+  ON public.business_campaigns FOR DELETE
+  TO anon, authenticated
+  USING (public.cq_is_owner() OR (public.cq_is_firebase_user() AND advertiser_uid = public.cq_uid() AND approval_status <> 'approved'));
+
+CREATE OR REPLACE FUNCTION public.increment_campaign_metric(p_id text, p_kind text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $fn$
+BEGIN
+  IF p_kind = 'impression' THEN
+    UPDATE public.business_campaigns SET impressions = impressions + 1 WHERE id = p_id AND approval_status = 'approved';
+  ELSIF p_kind = 'click' THEN
+    UPDATE public.business_campaigns SET clicks = clicks + 1 WHERE id = p_id AND approval_status = 'approved';
+  END IF;
+END;
+$fn$;
+
+-- 17. Daily Ad Impressions, Fill Rates & Verified Network Revenue History (Zero Fake Revenue)
+CREATE TABLE IF NOT EXISTS public.ad_telemetry_daily (
+  day date NOT NULL DEFAULT (now() AT TIME ZONE 'utc')::date,
+  network text NOT NULL CHECK (network IN ('adsense', 'admob', 'business_sponsored', 'rewarded', 'test')),
+  placement text NOT NULL CHECK (placement IN ('feed', 'video_interstitial', 'sidebar', 'rewarded')),
+  requests integer NOT NULL DEFAULT 0 CHECK (requests >= 0),
+  impressions integer NOT NULL DEFAULT 0 CHECK (impressions >= 0),
+  clicks integer NOT NULL DEFAULT 0 CHECK (clicks >= 0),
+  verified_revenue_cents integer NOT NULL DEFAULT 0 CHECK (verified_revenue_cents >= 0),
+  report_source text NOT NULL DEFAULT '',
+  PRIMARY KEY (day, network, placement)
+);
+
+ALTER TABLE public.ad_telemetry_daily ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "ad_telemetry_owner_all" ON public.ad_telemetry_daily;
+CREATE POLICY "ad_telemetry_owner_all"
+  ON public.ad_telemetry_daily FOR ALL
+  TO anon, authenticated
+  USING (public.cq_is_owner())
+  WITH CHECK (public.cq_is_owner());
+
+CREATE OR REPLACE FUNCTION public.record_ad_event(p_network text, p_placement text, p_event text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $fn$
+DECLARE
+  v_day date := (now() AT TIME ZONE 'utc')::date;
+BEGIN
+  IF p_network NOT IN ('adsense', 'admob', 'business_sponsored', 'rewarded', 'test') THEN RETURN; END IF;
+  IF p_placement NOT IN ('feed', 'video_interstitial', 'sidebar', 'rewarded') THEN RETURN; END IF;
+  INSERT INTO public.ad_telemetry_daily (day, network, placement, requests, impressions, clicks)
+  VALUES (
+    v_day, p_network, p_placement,
+    CASE WHEN p_event = 'request' THEN 1 ELSE 0 END,
+    CASE WHEN p_event = 'impression' THEN 1 ELSE 0 END,
+    CASE WHEN p_event = 'click' THEN 1 ELSE 0 END
+  )
+  ON CONFLICT (day, network, placement) DO UPDATE SET
+    requests = public.ad_telemetry_daily.requests + CASE WHEN p_event = 'request' THEN 1 ELSE 0 END,
+    impressions = public.ad_telemetry_daily.impressions + CASE WHEN p_event = 'impression' THEN 1 ELSE 0 END,
+    clicks = public.ad_telemetry_daily.clicks + CASE WHEN p_event = 'click' THEN 1 ELSE 0 END;
+END;
+$fn$;
+
+-- 18. Voluntary Rewarded Cosmetics (Frames, Animated Badges, Profile Auras — Zero Cash Value)
+CREATE TABLE IF NOT EXISTS public.user_cosmetics (
+  uid text PRIMARY KEY,
+  unlocked_items text[] NOT NULL DEFAULT ARRAY[]::text[],
+  equipped_frame text NOT NULL DEFAULT '',
+  equipped_badge text NOT NULL DEFAULT '',
+  equipped_aura text NOT NULL DEFAULT '',
+  rewarded_views_count integer NOT NULL DEFAULT 0 CHECK (rewarded_views_count >= 0),
+  last_reward_at timestamptz,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.user_cosmetics ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "user_cosmetics_public_read" ON public.user_cosmetics;
+CREATE POLICY "user_cosmetics_public_read"
+  ON public.user_cosmetics FOR SELECT
+  TO anon, authenticated
+  USING (true);
+
+DROP POLICY IF EXISTS "user_cosmetics_insert_own" ON public.user_cosmetics;
+CREATE POLICY "user_cosmetics_insert_own"
+  ON public.user_cosmetics FOR INSERT
+  TO anon, authenticated
+  WITH CHECK (public.cq_is_firebase_user() AND uid = public.cq_uid());
+
+DROP POLICY IF EXISTS "user_cosmetics_update_own" ON public.user_cosmetics;
+CREATE POLICY "user_cosmetics_update_own"
+  ON public.user_cosmetics FOR UPDATE
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND uid = public.cq_uid())
+  WITH CHECK (public.cq_is_firebase_user() AND uid = public.cq_uid());
+
+-- 19. 100% Free Direct Messaging
+CREATE TABLE IF NOT EXISTS public.direct_messages (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  sender_id text NOT NULL,
+  recipient_id text NOT NULL,
+  body text NOT NULL CHECK (char_length(body) BETWEEN 1 AND 500),
+  read boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (sender_id <> recipient_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_direct_messages_pair ON public.direct_messages (sender_id, recipient_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_direct_messages_recipient ON public.direct_messages (recipient_id, read, created_at DESC);
+
+ALTER TABLE public.direct_messages ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "direct_messages_read_participants" ON public.direct_messages;
+CREATE POLICY "direct_messages_read_participants"
+  ON public.direct_messages FOR SELECT
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND (sender_id = public.cq_uid() OR recipient_id = public.cq_uid()));
+
+DROP POLICY IF EXISTS "direct_messages_insert_sender" ON public.direct_messages;
+CREATE POLICY "direct_messages_insert_sender"
+  ON public.direct_messages FOR INSERT
+  TO anon, authenticated
+  WITH CHECK (public.cq_is_firebase_user() AND sender_id = public.cq_uid() AND recipient_id <> public.cq_uid() AND read = false);
+
+DROP POLICY IF EXISTS "direct_messages_update_read" ON public.direct_messages;
+CREATE POLICY "direct_messages_update_read"
+  ON public.direct_messages FOR UPDATE
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND recipient_id = public.cq_uid())
+  WITH CHECK (public.cq_is_firebase_user() AND recipient_id = public.cq_uid());
+
+-- 20. Real Monthly Active Users (MAU) Telemetry
+CREATE TABLE IF NOT EXISTS public.user_activity_pings (
+  uid text NOT NULL,
+  active_month text NOT NULL,
+  last_seen timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (uid, active_month)
+);
+
+ALTER TABLE public.user_activity_pings ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "user_activity_owner_read" ON public.user_activity_pings;
+CREATE POLICY "user_activity_owner_read"
+  ON public.user_activity_pings FOR SELECT
+  TO anon, authenticated
+  USING (public.cq_is_owner() OR (public.cq_is_firebase_user() AND uid = public.cq_uid()));
+
+DROP POLICY IF EXISTS "user_activity_upsert_own" ON public.user_activity_pings;
+CREATE POLICY "user_activity_upsert_own"
+  ON public.user_activity_pings FOR INSERT
+  TO anon, authenticated
+  WITH CHECK (public.cq_is_firebase_user() AND uid = public.cq_uid());
+
+DROP POLICY IF EXISTS "user_activity_update_own" ON public.user_activity_pings;
+CREATE POLICY "user_activity_update_own"
+  ON public.user_activity_pings FOR UPDATE
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND uid = public.cq_uid())
+  WITH CHECK (public.cq_is_firebase_user() AND uid = public.cq_uid());
+
+-- 21. Grants for Monetization, Cosmetics, Free Messaging & MAU
+GRANT SELECT, INSERT, UPDATE ON public.ad_settings TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.business_campaigns TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE ON public.ad_telemetry_daily TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE ON public.user_cosmetics TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE ON public.direct_messages TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE ON public.user_activity_pings TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.increment_campaign_metric(text, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.record_ad_event(text, text, text) TO anon, authenticated;
+

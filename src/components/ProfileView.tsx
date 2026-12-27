@@ -6,7 +6,6 @@ import {
   Check,
   Upload,
   Sparkles,
-  Lock,
   Save,
   Share2,
   UserCheck,
@@ -16,6 +15,7 @@ import {
   Camera,
   Bookmark,
   Swords,
+  Play,
 } from 'lucide-react';
 import {
   BADGE_CATALOG,
@@ -23,15 +23,19 @@ import {
   PublicProfile,
   Submission,
   UserAccount,
+  UserCosmetics,
   xpProgressForLevel,
 } from '../types';
 import { compressImageFile, formatBytes } from '../utils/imageCompress';
 import { formatDuration } from '../utils/videoProcess';
+import { getCosmeticById } from '../utils/adNetwork';
 import { PostActionMenu } from './PostMenuModals';
 
 interface ProfileViewProps {
   account: UserAccount | null;
   profile: PublicProfile | null;
+  cosmetics?: UserCosmetics | null;
+  rewardedAdsEnabled?: boolean;
   mySubmissions: Submission[];
   bookmarkedSubmissions: Submission[];
   bookmarkedIds: Set<string>;
@@ -51,6 +55,7 @@ interface ProfileViewProps {
     avatarUrl?: string;
   }) => Promise<void>;
   onOpenFollowList: (uid: string, tab: 'followers' | 'following') => void;
+  onOpenCosmeticVault: () => void;
   onEditCaption: (sub: Submission) => void;
   onDeletePost: (sub: Submission) => void;
   onShare: (sub: Submission) => void;
@@ -68,6 +73,8 @@ const FREE_THEMES: { id: PublicProfile['bannerTheme']; label: string }[] = [
 export const ProfileView: React.FC<ProfileViewProps> = ({
   account,
   profile,
+  cosmetics,
+  rewardedAdsEnabled = true,
   mySubmissions,
   bookmarkedSubmissions,
   bookmarkedIds,
@@ -80,6 +87,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onClaimStreak,
   onUpdateProfile,
   onOpenFollowList,
+  onOpenCosmeticVault,
   onEditCaption,
   onDeletePost,
   onShare,
@@ -99,6 +107,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [claiming, setClaiming] = useState(false);
   const [gridTab, setGridTab] = useState<'all' | 'video' | 'photo' | 'bookmarks'>('all');
 
+  const equippedFrame = getCosmeticById(cosmetics?.equippedFrame);
+  const equippedBadge = getCosmeticById(cosmetics?.equippedBadge);
+  const equippedAura = getCosmeticById(cosmetics?.equippedAura);
+
   const gridItems = useMemo(() => {
     if (gridTab === 'bookmarks') return bookmarkedSubmissions;
     if (gridTab === 'video') return mySubmissions.filter((s) => s.mediaType === 'video');
@@ -112,7 +124,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         <UserCheck size={36} color="#a855f7" />
         <h1 className="cq-h1" style={{ fontSize: '1.45rem' }}>Your CloutQuest Profile</h1>
         <p style={{ color: 'var(--text-secondary)', maxWidth: 420 }}>
-          Sign in with Google to customize your profile, build your following, claim daily streaks, collect achievement badges, and manage your uploaded photos &amp; videos.
+          Sign in with Google to customize your profile, build your following, claim daily streaks, collect achievement badges, and manage your uploaded photos &amp; videos — 100% free forever.
         </p>
         <button className="btn-glow" onClick={onSignIn}>Sign in with Google</button>
       </section>
@@ -172,15 +184,23 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     <section aria-label="User Profile">
       {/* Banner Header */}
       <div
-        className={`cq-card banner-${profile.bannerTheme || 'obsidian-purple'}`}
+        className={`cq-card banner-${profile.bannerTheme || 'obsidian-purple'} ${equippedAura?.cssClass || ''}`}
         style={{ padding: 24, marginBottom: 18, borderColor: 'rgba(168, 85, 247, 0.45)' }}
       >
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
             {profile.avatarUrl ? (
-              <img src={profile.avatarUrl} alt={profile.displayName} className="cq-avatar" style={{ width: 76, height: 76 }} />
+              <img
+                src={profile.avatarUrl}
+                alt={profile.displayName}
+                className={`cq-avatar ${equippedFrame?.cssClass || ''}`}
+                style={{ width: 76, height: 76 }}
+              />
             ) : (
-              <div className="cq-avatar" style={{ width: 76, height: 76, fontSize: '1.65rem' }}>
+              <div
+                className={`cq-avatar ${equippedFrame?.cssClass || ''}`}
+                style={{ width: 76, height: 76, fontSize: '1.65rem' }}
+              >
                 {(profile.displayName || 'C')[0].toUpperCase()}
               </div>
             )}
@@ -188,6 +208,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <h1 className="cq-h1" style={{ fontSize: '1.55rem' }}>{profile.displayName}</h1>
                 <span className="cq-pill gold">LVL {profile.level}</span>
+                {equippedBadge && (
+                  <span className={`cq-pill ${equippedBadge.tier} ${equippedBadge.cssClass}`}>
+                    <Sparkles size={11} /> {equippedBadge.name}
+                  </span>
+                )}
                 {globalRank > 0 && (
                   <span className="cq-pill blue">
                     <Trophy size={11} /> Rank #{globalRank}
@@ -483,20 +508,29 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </div>
 
           <div className="cq-card" style={{ borderColor: 'rgba(245, 197, 66, 0.35)' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8 }}>
               <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.12rem', display: 'flex', alignItems: 'center', gap: 7 }}>
-                <Sparkles size={17} color="#f5c542" /> CloutQuest Pro ($4.99/mo)
+                <Sparkles size={17} color="#f5c542" /> Voluntary Cosmetic Vault
               </h2>
-              <span className="cq-pill muted"><Lock size={11} /> Disabled</span>
+              <span className="cq-pill blue">100% Free App</span>
             </div>
-            <ul style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', paddingLeft: 18, lineHeight: 1.65, marginBottom: 12 }}>
-              <li>Animated holographic profile auras &amp; gold nameplate frames</li>
-              <li>Optional ad-free discovery feed toggle</li>
-              <li>Extended creator engagement exports</li>
-              <li>Core gameplay, challenges, battles, and XP stay 100% free</li>
+            <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', lineHeight: 1.55, marginBottom: 10 }}>
+              CloutQuest has <strong>zero subscriptions, zero paywalls, and zero paid virtual currencies</strong>. All core features — unlimited uploads, free messaging, battles, and profile customization — stay free forever.
+            </p>
+            <ul style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', paddingLeft: 18, lineHeight: 1.6, marginBottom: 12 }}>
+              <li>Voluntarily watch optional rewarded ads to unlock animated avatar frames, badges &amp; profile auras</li>
+              <li>Unlocked cosmetics: <strong style={{ color: '#fff' }}>{cosmetics?.unlockedItems?.length || 0} / 8</strong></li>
+              <li>Purely cosmetic — zero cash value and never required to play</li>
             </ul>
-            <button className="btn-gold" disabled style={{ width: '100%' }}>
-              <Lock size={14} /> Billing Disabled Until Payments Are Configured
+            <button
+              type="button"
+              id="open-cosmetic-vault-btn"
+              className="btn-gold"
+              style={{ width: '100%' }}
+              disabled={!rewardedAdsEnabled && (cosmetics?.unlockedItems?.length || 0) === 0}
+              onClick={onOpenCosmeticVault}
+            >
+              <Play size={14} /> Open Voluntary Cosmetic Vault
             </button>
           </div>
         </div>

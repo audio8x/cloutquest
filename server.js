@@ -200,6 +200,61 @@ app.use(
     },
   })
 );
+// Stripe webhook MUST read raw request body for HMAC-SHA256 signature verification
+app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
+  const webhookSecret = (process.env.STRIPE_WEBHOOK_SECRET || '').trim();
+  if (!webhookSecret) {
+    return res.status(503).json({ error: 'Stripe webhook signing secret is not configured.' });
+  }
+  const sigHeader = String(req.headers['stripe-signature'] || '');
+  const parts = Object.fromEntries(
+    sigHeader.split(',').map((kv) => {
+      const idx = kv.indexOf('=');
+      return idx === -1 ? [kv.trim(), ''] : [kv.slice(0, idx).trim(), kv.slice(idx + 1).trim()];
+    })
+  );
+  const timestamp = parts.t;
+  const sigV1 = parts.v1;
+  if (!timestamp || !sigV1) {
+    return res.status(400).json({ error: 'Missing Stripe signature header.' });
+  }
+  const rawBody = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : String(req.body || '');
+  const expected = crypto.createHmac('sha256', webhookSecret).update(`${timestamp}.${rawBody}`).digest('hex');
+  const sigBuf = Buffer.from(sigV1, 'hex');
+  const expBuf = Buffer.from(expected, 'hex');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return res.status(400).json({ error: 'Invalid Stripe webhook signature.' });
+  }
+  try {
+    const event = JSON.parse(rawBody);
+    if (event.type === 'checkout.session.completed' && event.data?.object?.metadata?.campaignId) {
+      const campaignId = String(event.data.object.metadata.campaignId);
+      const sessionId = String(event.data.object.id || '');
+      const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+      const sbUrl = (process.env.SUPABASE_URL || 'https://vnclthqfcecbvexfglye.supabase.co').trim();
+      if (serviceKey) {
+        await fetch(`${sbUrl}/rest/v1/business_campaigns?id=eq.${encodeURIComponent(campaignId)}`, {
+          method: 'PATCH',
+          headers: {
+            apikey: serviceKey,
+            Authorization: `Bearer ${serviceKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            payment_status: 'paid',
+            stripe_session_id: sessionId,
+          }),
+        });
+      }
+      console.log(`Verified Stripe checkout completed for business campaign ${campaignId}`);
+    }
+    return res.json({ received: true });
+  } catch (err) {
+    console.error('Stripe webhook handling error:', err.message);
+    return res.status(400).json({ error: 'Malformed webhook payload.' });
+  }
+});
+
 app.use(express.json({ limit: '1mb' }));
 
 // Security headers
@@ -211,6 +266,110 @@ app.use((req, res, next) => {
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'cloutquest', timestamp: new Date().toISOString() });
+});
+
+// Dynamic /ads.txt required by Google AdSense & Google AdMob verification
+app.get('/ads.txt', async (_req, res) => {
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=600');
+  let pubId = (process.env.ADSENSE_PUBLISHER_ID || '').trim();
+  if (!pubId) {
+    try {
+      const sbUrl = (process.env.SUPABASE_URL || 'https://vnclthqfcecbvexfglye.supabase.co').trim();
+      const sbAnon = (process.env.SUPABASE_ANON_KEY || 'sb_publishable_64J9CRyRD4udmf3jw7H3eg_GkOAdNDr').trim();
+      const r = await fetch(`${sbUrl}/rest/v1/ad_settings?id=eq.global&select=adsense_publisher_id`, {
+        headers: { apikey: sbAnon },
+      });
+      if (r.ok) {
+        const rows = await r.json();
+        if (Array.isArray(rows) && rows[0]?.adsense_publisher_id) {
+          pubId = String(rows[0].adsense_publisher_id).trim();
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const normalized = pubId.replace(/^ca-/i, '');
+  if (/^pub-\d{10,20}$/i.test(normalized)) {
+    return res.send(`google.com, ${normalized}, DIRECT, f08c47fec0942fa0\n`);
+  }
+  return res.send(
+    '# CloutQuest ads.txt — Configure your Google AdSense Publisher ID (ca-pub-XXXXXXXXXXXXXXXX) in Owner Dashboard -> Ad Placement Controls\n'
+  );
+});
+
+// Business Advertising Stripe status & Checkout Session creation (never exposes secret keys to frontend)
+app.get('/api/business-ads/status', (_req, res) => {
+  const stripeKey = (process.env.STRIPE_SECRET_KEY || '').trim();
+  const webhookSecret = (process.env.STRIPE_WEBHOOK_SECRET || '').trim();
+  res.json({
+    stripeConfigured: stripeKey.startsWith('sk_'),
+    webhookConfigured: webhookSecret.startsWith('whsec_'),
+  });
+});
+
+app.post('/api/business-ads/checkout', requireAuth, async (req, res) => {
+  const stripeKey = (process.env.STRIPE_SECRET_KEY || '').trim();
+  if (!stripeKey.startsWith('sk_')) {
+    return res.json({
+      testMode: true,
+      message: 'Stripe secret key is not configured yet. Campaign saved in Test Checkout Mode.',
+    });
+  }
+  try {
+    const {
+      campaignId,
+      businessName,
+      headline,
+      placement = 'feed',
+      durationDays = 3,
+      priceCents = 4500,
+      contactEmail = '',
+    } = req.body || {};
+
+    const cleanPrice = Math.min(10_000_000, Math.max(100, Math.round(Number(priceCents) || 0)));
+    const cleanDays = Math.min(180, Math.max(1, Math.round(Number(durationDays) || 3)));
+    const cleanId = String(campaignId || '').trim().slice(0, 80);
+    if (!cleanId) return res.status(400).json({ error: 'Missing campaignId.' });
+
+    const origin = `${req.protocol}://${req.get('host')}`;
+    const form = new URLSearchParams();
+    form.set('mode', 'payment');
+    form.set('success_url', `${origin}/?stripe_checkout=success&campaign=${encodeURIComponent(cleanId)}`);
+    form.set('cancel_url', `${origin}/?stripe_checkout=cancelled&campaign=${encodeURIComponent(cleanId)}`);
+    if (contactEmail) form.set('customer_email', String(contactEmail).slice(0, 120));
+    form.set('metadata[campaignId]', cleanId);
+    form.set('metadata[advertiserUid]', req.user.uid);
+    form.set('line_items[0][quantity]', '1');
+    form.set('line_items[0][price_data][currency]', 'usd');
+    form.set('line_items[0][price_data][unit_amount]', String(cleanPrice));
+    form.set(
+      'line_items[0][price_data][product_data][name]',
+      `CloutQuest Sponsored Campaign (${cleanDays}d • ${String(placement)})`
+    );
+    form.set(
+      'line_items[0][price_data][product_data][description]',
+      `${String(businessName || 'Advertiser').slice(0, 60)} — ${String(headline || 'Sponsored Ad').slice(0, 90)}`
+    );
+
+    const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${stripeKey}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: form.toString(),
+    });
+    const session = await stripeRes.json();
+    if (!stripeRes.ok || !session.url) {
+      return res.status(502).json({ error: session?.error?.message || 'Stripe Checkout session creation failed.' });
+    }
+    return res.json({ checkoutUrl: session.url, sessionId: session.id });
+  } catch (err) {
+    console.error('Stripe checkout error:', err);
+    return res.status(500).json({ error: 'Could not initialize Stripe Checkout.' });
+  }
 });
 
 // 1. Bootstrap or sync user profile & handle referral invite code

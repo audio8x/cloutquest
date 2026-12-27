@@ -25,6 +25,8 @@ import {
 } from 'lucide-react';
 import {
   AdPlacement,
+  AdSettings,
+  BusinessCampaign,
   CHALLENGE_CATEGORIES,
   CommentItem,
   PublicProfile,
@@ -41,7 +43,9 @@ import {
   setQualityMode,
   VideoQualityMode,
 } from '../utils/videoFeedCache';
+import { ConsentChoice } from '../utils/adNetwork';
 import { PostActionMenu } from './PostMenuModals';
+import { SponsoredAdCard } from './SponsoredAdCard';
 
 interface VerticalVideoPlayerProps {
   submission: Submission;
@@ -443,6 +447,10 @@ interface DiscoveryFeedProps {
   votedSubmissionIds: Set<string>;
   followingIds: Set<string>;
   ads: AdPlacement[];
+  adSettings: AdSettings;
+  businessCampaigns: BusinessCampaign[];
+  consent: ConsentChoice;
+  hiddenAdIds: Set<string>;
   currentUserId?: string;
   currentProfile?: PublicProfile | null;
   isAdmin?: boolean;
@@ -459,6 +467,10 @@ interface DiscoveryFeedProps {
   onReport: (targetType: 'submission' | 'comment', targetId: string, targetAuthorId: string) => void;
   onOpenSubmitModal: (mode?: 'video' | 'photo') => void;
   onAdClick: (ad: AdPlacement) => void;
+  onHideAd: (adKey: string) => void;
+  onReportAd: (adKey: string, label: string) => void;
+  onOpenPrivacy: () => void;
+  onOpenBusinessPortal: () => void;
 }
 
 export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
@@ -470,6 +482,10 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
   votedSubmissionIds,
   followingIds,
   ads,
+  adSettings,
+  businessCampaigns,
+  consent,
+  hiddenAdIds,
   currentUserId,
   isAdmin = false,
   onLike,
@@ -485,6 +501,10 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
   onReport,
   onOpenSubmitModal,
   onAdClick,
+  onHideAd,
+  onReportAd,
+  onOpenPrivacy,
+  onOpenBusinessPortal,
 }) => {
   const [feedScope, setFeedScope] = useState<'for_you' | 'following'>('for_you');
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
@@ -791,209 +811,246 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
             </div>
           ) : (
             <div ref={scrollerRef} className="cq-vertical-scroller">
-              {filtered.map((sub, idx) => {
-                const isLiked = likedIds.has(sub.id);
-                const isBookmarked = bookmarkedIds.has(sub.id);
-                const isVoted = votedSubmissionIds.has(sub.id);
-                const isFollowing = followingIds.has(sub.authorId);
-                const isOwn = currentUserId === sub.authorId;
-                const canManage = isOwn || isAdmin;
-                const isVideo = sub.mediaType === 'video' && Boolean(sub.videoUrl);
-                const isActive = idx === activeIndex;
-                // Only mount live <video> elements for active, previous 1, and next 2 cards!
-                const isNearby = idx >= activeIndex - 1 && idx <= activeIndex + 2;
+              {(() => {
+                const interval = Math.min(10, Math.max(6, adSettings.feedAdInterval || 7));
+                const feedCampaigns = businessCampaigns.filter(
+                  (c) => (c.placement === 'feed' || c.placement === 'video_interstitial') && !hiddenAdIds.has(c.id)
+                );
+                const videoCampaigns = businessCampaigns.filter(
+                  (c) => c.placement === 'video_interstitial' && !hiddenAdIds.has(c.id)
+                );
+                return filtered.map((sub, idx) => {
+                  const isLiked = likedIds.has(sub.id);
+                  const isBookmarked = bookmarkedIds.has(sub.id);
+                  const isVoted = votedSubmissionIds.has(sub.id);
+                  const isFollowing = followingIds.has(sub.authorId);
+                  const isOwn = currentUserId === sub.authorId;
+                  const canManage = isOwn || isAdmin;
+                  const isVideo = sub.mediaType === 'video' && Boolean(sub.videoUrl);
+                  const isActive = idx === activeIndex;
+                  // Only mount live <video> elements for active, previous 1, and next 2 cards!
+                  const isNearby = idx >= activeIndex - 1 && idx <= activeIndex + 2;
 
-                return (
-                  <article
-                    key={sub.id}
-                    data-reel-index={idx}
-                    ref={(el) => {
-                      if (el) cardRefs.current.set(idx, el);
-                      else cardRefs.current.delete(idx);
-                    }}
-                    className="cq-reel-card"
-                  >
-                    {isVideo ? (
-                      <VerticalVideoPlayer
-                        submission={sub}
-                        isActive={isActive}
-                        isNearby={isNearby}
-                        muted={globalMuted}
-                        qualityMode={qualityMode}
-                        onCycleQuality={cycleQuality}
-                        onToggleMute={() => setGlobalMuted((m) => !m)}
-                        onActiveReady={() => setActiveVideoReady(true)}
-                      />
-                    ) : (
-                      <img
-                        src={sub.mediaDataUrl}
-                        alt={sub.caption}
-                        loading={isNearby ? 'eager' : 'lazy'}
-                        decoding="async"
-                        className="cq-reel-img"
-                      />
-                    )}
-                    <div className="cq-reel-gradient" />
+                  // Interleave a clearly labeled Sponsored ad every 6-10 posts (capped at 6 per feed to prevent excessive ads)
+                  const adNumber = (idx + 1) / interval;
+                  const isAdBoundary = (idx + 1) % interval === 0 && adNumber <= 6;
+                  const isVideoSlot = mediaFilter === 'video' || isVideo;
+                  const slotEnabled = isVideoSlot ? adSettings.enableVideoAds : adSettings.enableFeedAds;
+                  const slotKey = `cq-feed-slot-${isVideoSlot ? 'vid' : 'nat'}-${adNumber}`;
+                  const pool = isVideoSlot && videoCampaigns.length > 0 ? videoCampaigns : feedCampaigns;
+                  const pickedCampaign = pool.length > 0 ? pool[(adNumber - 1) % pool.length] : null;
+                  const showInterleavedAd =
+                    isAdBoundary &&
+                    slotEnabled &&
+                    !hiddenAdIds.has(pickedCampaign?.id || slotKey);
 
-                    {/* Top Pills + Three-Dot Menu on Every Uploaded Picture & Video */}
-                    <div className="cq-reel-top" style={{ zIndex: 12 }}>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', minWidth: 0 }}>
-                        <span className="cq-pill purple">{sub.category}</span>
-                        <span
-                          className="cq-pill blue"
-                          style={{ maxWidth: 190, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                        >
-                          {sub.challengeTitle}
-                        </span>
-                      </div>
-                      <PostActionMenu
-                        submission={sub}
-                        canManage={canManage}
-                        isBookmarked={isBookmarked}
-                        onEditCaption={onEditCaption}
-                        onDeletePost={onDeletePost}
-                        onShare={onShare}
-                        onToggleBookmark={onToggleBookmark}
-                        onReport={(s) => onReport('submission', s.id, s.authorId)}
-                      />
-                    </div>
-
-                    {/* Right Vertical Action Rail (Likes, Votes, Comments, Bookmark, Share) */}
-                    <div className="cq-reel-rail" style={{ zIndex: 5 }}>
-                      <button
-                        className={`cq-rail-btn ${isLiked ? 'active-like' : ''}`}
-                        aria-label="Like entry"
-                        disabled={busyKey === `like-${sub.id}`}
-                        onClick={async () => {
-                          setBusyKey(`like-${sub.id}`);
-                          try {
-                            await onLike(sub.id);
-                          } finally {
-                            setBusyKey(null);
-                          }
+                  return (
+                    <React.Fragment key={sub.id}>
+                      <article
+                        data-reel-index={idx}
+                        ref={(el) => {
+                          if (el) cardRefs.current.set(idx, el);
+                          else cardRefs.current.delete(idx);
                         }}
+                        className="cq-reel-card"
                       >
-                        <span className="cq-rail-circle">
-                          <Heart size={20} fill={isLiked ? '#ff4d6d' : 'none'} />
-                        </span>
-                        <span>{sub.likeCount || 0}</span>
-                      </button>
+                        {isVideo ? (
+                          <VerticalVideoPlayer
+                            submission={sub}
+                            isActive={isActive}
+                            isNearby={isNearby}
+                            muted={globalMuted}
+                            qualityMode={qualityMode}
+                            onCycleQuality={cycleQuality}
+                            onToggleMute={() => setGlobalMuted((m) => !m)}
+                            onActiveReady={() => setActiveVideoReady(true)}
+                          />
+                        ) : (
+                          <img
+                            src={sub.mediaDataUrl}
+                            alt={sub.caption}
+                            loading={isNearby ? 'eager' : 'lazy'}
+                            decoding="async"
+                            className="cq-reel-img"
+                          />
+                        )}
+                        <div className="cq-reel-gradient" />
 
-                      <button
-                        className={`cq-rail-btn ${isVoted ? 'active-vote' : ''}`}
-                        aria-label="Verified community vote"
-                        title={isOwn ? 'Cannot vote on your own entry' : 'Verified Anti-Bot Vote (+10 XP)'}
-                        disabled={busyKey === `vote-${sub.id}` || isOwn || isVoted}
-                        onClick={async () => {
-                          setBusyKey(`vote-${sub.id}`);
-                          try {
-                            await onVote(sub.id, Math.max(1500, Date.now() - mountTimeRef.current));
-                          } finally {
-                            setBusyKey(null);
-                          }
-                        }}
-                      >
-                        <span className="cq-rail-circle">
-                          <ShieldCheck size={20} />
-                        </span>
-                        <span>{sub.voteCount || 0}</span>
-                      </button>
-
-                      <button
-                        className="cq-rail-btn"
-                        aria-label="Open comments"
-                        onClick={() => setActiveCommentSub(sub)}
-                      >
-                        <span className="cq-rail-circle">
-                          <MessageCircle size={20} />
-                        </span>
-                        <span>{sub.commentCount || 0}</span>
-                      </button>
-
-                      <button
-                        className={`cq-rail-btn ${isBookmarked ? 'active-bookmark' : ''}`}
-                        aria-label={isBookmarked ? 'Remove bookmark' : 'Save bookmark'}
-                        disabled={busyKey === `bm-${sub.id}`}
-                        onClick={async () => {
-                          setBusyKey(`bm-${sub.id}`);
-                          try {
-                            await onToggleBookmark(sub);
-                          } finally {
-                            setBusyKey(null);
-                          }
-                        }}
-                      >
-                        <span className="cq-rail-circle">
-                          <Bookmark size={19} fill={isBookmarked ? '#f5c542' : 'none'} />
-                        </span>
-                        <span>{isBookmarked ? 'Saved' : 'Save'}</span>
-                      </button>
-
-                      <button
-                        className="cq-rail-btn"
-                        aria-label="Share entry"
-                        onClick={() => onShare(sub)}
-                      >
-                        <span className="cq-rail-circle">
-                          <Share2 size={19} />
-                        </span>
-                        <span>{sub.shareCount || 0}</span>
-                      </button>
-                    </div>
-
-                    {/* Bottom Creator Profile Row (Clickable Avatar & Handle + Instant Follow/Unfollow) */}
-                    <div className="cq-reel-bottom" style={{ zIndex: 4 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                        <button
-                          type="button"
-                          onClick={() => onSelectProfile(sub.authorId)}
-                          style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, textAlign: 'left' }}
-                        >
-                          {sub.authorAvatar ? (
-                            <img src={sub.authorAvatar} alt={sub.authorName} className="cq-avatar" />
-                          ) : (
-                            <div className="cq-avatar">{(sub.authorName || 'C')[0].toUpperCase()}</div>
-                          )}
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontWeight: 800, fontSize: '0.96rem', color: '#fff' }}>{sub.authorName}</div>
-                            <div style={{ fontSize: '0.78rem', color: 'var(--blue-400)' }}>@{sub.authorHandle}</div>
+                        {/* Top Pills + Three-Dot Menu on Every Uploaded Picture & Video */}
+                        <div className="cq-reel-top" style={{ zIndex: 12 }}>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', minWidth: 0 }}>
+                            <span className="cq-pill purple">{sub.category}</span>
+                            <span
+                              className="cq-pill blue"
+                              style={{ maxWidth: 190, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                            >
+                              {sub.challengeTitle}
+                            </span>
                           </div>
-                        </button>
-                        {!isOwn && (
+                          <PostActionMenu
+                            submission={sub}
+                            canManage={canManage}
+                            isBookmarked={isBookmarked}
+                            onEditCaption={onEditCaption}
+                            onDeletePost={onDeletePost}
+                            onShare={onShare}
+                            onToggleBookmark={onToggleBookmark}
+                            onReport={(s) => onReport('submission', s.id, s.authorId)}
+                          />
+                        </div>
+
+                        {/* Right Vertical Action Rail (Likes, Votes, Comments, Bookmark, Share) */}
+                        <div className="cq-reel-rail" style={{ zIndex: 5 }}>
                           <button
-                            type="button"
-                            className={isFollowing ? 'btn-ghost' : 'btn-glow'}
-                            style={{ padding: '5px 11px', fontSize: '0.76rem', marginLeft: 'auto', flexShrink: 0 }}
-                            disabled={busyKey === `follow-${sub.authorId}`}
+                            className={`cq-rail-btn ${isLiked ? 'active-like' : ''}`}
+                            aria-label="Like entry"
+                            disabled={busyKey === `like-${sub.id}`}
                             onClick={async () => {
-                              setBusyKey(`follow-${sub.authorId}`);
+                              setBusyKey(`like-${sub.id}`);
                               try {
-                                await onFollow(sub.authorId);
+                                await onLike(sub.id);
                               } finally {
                                 setBusyKey(null);
                               }
                             }}
                           >
-                            {isFollowing ? <UserCheck size={14} /> : <UserPlus size={14} />}
-                            {isFollowing ? 'Following' : 'Follow'}
+                            <span className="cq-rail-circle">
+                              <Heart size={20} fill={isLiked ? '#ff4d6d' : 'none'} />
+                            </span>
+                            <span>{sub.likeCount || 0}</span>
                           </button>
-                        )}
-                      </div>
-                      <p style={{ fontSize: '0.9rem', lineHeight: 1.45, color: '#eef2ff' }}>
-                        {renderWithMentions(sub.caption)}
-                      </p>
-                      <div style={{ display: 'flex', gap: 10, fontSize: '0.74rem', color: 'var(--text-secondary)', alignItems: 'center' }}>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                          {isVideo ? <Film size={12} color="#f5c542" /> : <Camera size={12} color="#00e5ff" />}
-                          {isVideo ? 'Video Drop' : 'Photo Drop'}
-                        </span>
-                        {sub.compressedBytes ? <span>{formatBytes(sub.compressedBytes)}</span> : null}
-                        <span>• {new Date(sub.createdAt).toLocaleDateString()}</span>
-                      </div>
-                    </div>
-                  </article>
-                );
-              })}
+
+                          <button
+                            className={`cq-rail-btn ${isVoted ? 'active-vote' : ''}`}
+                            aria-label="Verified community vote"
+                            title={isOwn ? 'Cannot vote on your own entry' : 'Verified Anti-Bot Vote (+10 XP)'}
+                            disabled={busyKey === `vote-${sub.id}` || isOwn || isVoted}
+                            onClick={async () => {
+                              setBusyKey(`vote-${sub.id}`);
+                              try {
+                                await onVote(sub.id, Math.max(1500, Date.now() - mountTimeRef.current));
+                              } finally {
+                                setBusyKey(null);
+                              }
+                            }}
+                          >
+                            <span className="cq-rail-circle">
+                              <ShieldCheck size={20} />
+                            </span>
+                            <span>{sub.voteCount || 0}</span>
+                          </button>
+
+                          <button
+                            className="cq-rail-btn"
+                            aria-label="Open comments"
+                            onClick={() => setActiveCommentSub(sub)}
+                          >
+                            <span className="cq-rail-circle">
+                              <MessageCircle size={20} />
+                            </span>
+                            <span>{sub.commentCount || 0}</span>
+                          </button>
+
+                          <button
+                            className={`cq-rail-btn ${isBookmarked ? 'active-bookmark' : ''}`}
+                            aria-label={isBookmarked ? 'Remove bookmark' : 'Save bookmark'}
+                            disabled={busyKey === `bm-${sub.id}`}
+                            onClick={async () => {
+                              setBusyKey(`bm-${sub.id}`);
+                              try {
+                                await onToggleBookmark(sub);
+                              } finally {
+                                setBusyKey(null);
+                              }
+                            }}
+                          >
+                            <span className="cq-rail-circle">
+                              <Bookmark size={19} fill={isBookmarked ? '#f5c542' : 'none'} />
+                            </span>
+                            <span>{isBookmarked ? 'Saved' : 'Save'}</span>
+                          </button>
+
+                          <button
+                            className="cq-rail-btn"
+                            aria-label="Share entry"
+                            onClick={() => onShare(sub)}
+                          >
+                            <span className="cq-rail-circle">
+                              <Share2 size={19} />
+                            </span>
+                            <span>{sub.shareCount || 0}</span>
+                          </button>
+                        </div>
+
+                        {/* Bottom Creator Profile Row (Clickable Avatar & Handle + Instant Follow/Unfollow) */}
+                        <div className="cq-reel-bottom" style={{ zIndex: 4 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                            <button
+                              type="button"
+                              onClick={() => onSelectProfile(sub.authorId)}
+                              style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, textAlign: 'left' }}
+                            >
+                              {sub.authorAvatar ? (
+                                <img src={sub.authorAvatar} alt={sub.authorName} className="cq-avatar" />
+                              ) : (
+                                <div className="cq-avatar">{(sub.authorName || 'C')[0].toUpperCase()}</div>
+                              )}
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontWeight: 800, fontSize: '0.96rem', color: '#fff' }}>{sub.authorName}</div>
+                                <div style={{ fontSize: '0.78rem', color: 'var(--blue-400)' }}>@{sub.authorHandle}</div>
+                              </div>
+                            </button>
+                            {!isOwn && (
+                              <button
+                                type="button"
+                                className={isFollowing ? 'btn-ghost' : 'btn-glow'}
+                                style={{ padding: '5px 11px', fontSize: '0.76rem', marginLeft: 'auto', flexShrink: 0 }}
+                                disabled={busyKey === `follow-${sub.authorId}`}
+                                onClick={async () => {
+                                  setBusyKey(`follow-${sub.authorId}`);
+                                  try {
+                                    await onFollow(sub.authorId);
+                                  } finally {
+                                    setBusyKey(null);
+                                  }
+                                }}
+                              >
+                                {isFollowing ? <UserCheck size={14} /> : <UserPlus size={14} />}
+                                {isFollowing ? 'Following' : 'Follow'}
+                              </button>
+                            )}
+                          </div>
+                          <p style={{ fontSize: '0.9rem', lineHeight: 1.45, color: '#eef2ff' }}>
+                            {renderWithMentions(sub.caption)}
+                          </p>
+                          <div style={{ display: 'flex', gap: 10, fontSize: '0.74rem', color: 'var(--text-secondary)', alignItems: 'center' }}>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              {isVideo ? <Film size={12} color="#f5c542" /> : <Camera size={12} color="#00e5ff" />}
+                              {isVideo ? 'Video Drop' : 'Photo Drop'}
+                            </span>
+                            {sub.compressedBytes ? <span>{formatBytes(sub.compressedBytes)}</span> : null}
+                            <span>• {new Date(sub.createdAt).toLocaleDateString()}</span>
+                          </div>
+                        </div>
+                      </article>
+
+                      {showInterleavedAd && (
+                        <SponsoredAdCard
+                          variant={isVideoSlot ? 'video_interstitial' : 'feed_reel'}
+                          adSettings={adSettings}
+                          consent={consent}
+                          campaign={pickedCampaign}
+                          slotKey={slotKey}
+                          onHideAd={onHideAd}
+                          onReportAd={onReportAd}
+                          onOpenPrivacy={onOpenPrivacy}
+                          onOpenBusinessPortal={onOpenBusinessPortal}
+                        />
+                      )}
+                    </React.Fragment>
+                  );
+                });
+              })()}
             </div>
           )}
         </div>
@@ -1003,15 +1060,33 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
           <div className="cq-card">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
               <ShieldCheck size={18} color="#f5c542" />
-              <h3 style={{ fontFamily: 'var(--font-display)', fontSize: '1.05rem' }}>Fair Play &amp; Anti-Bot Voting</h3>
+              <h3 style={{ fontFamily: 'var(--font-display)', fontSize: '1.05rem' }}>100% Free &amp; Fair Play</h3>
             </div>
             <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              Every vote is server-verified with signed account identity, one-vote-per-entry locking, self-vote blocking, and sliding-window rate limits.
+              Unlimited uploads, free direct messaging, following, and anti-bot verified community voting — with zero subscriptions or paywalls.
             </p>
             <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid rgba(255,255,255,0.08)', fontSize: '0.78rem', color: 'var(--gold-400)' }}>
-              All core features are 100% free. XP &amp; leaderboard points carry no monetary value.
+              XP &amp; leaderboard points carry no monetary value.
             </div>
           </div>
+
+          {adSettings.enableSidebarAds && !hiddenAdIds.has('cq-sidebar-companion') && (
+            <SponsoredAdCard
+              variant="sidebar"
+              adSettings={adSettings}
+              consent={consent}
+              campaign={
+                businessCampaigns.find((c) => c.placement === 'sidebar' && !hiddenAdIds.has(c.id)) ||
+                businessCampaigns.find((c) => !hiddenAdIds.has(c.id)) ||
+                null
+              }
+              slotKey="cq-sidebar-companion"
+              onHideAd={onHideAd}
+              onReportAd={onReportAd}
+              onOpenPrivacy={onOpenPrivacy}
+              onOpenBusinessPortal={onOpenBusinessPortal}
+            />
+          )}
 
           <div className="cq-card">
             <span className="cq-pill gold" style={{ marginBottom: 10 }}>Video &amp; Photo Studio</span>
@@ -1034,7 +1109,7 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
               <a
                 href={ad.targetUrl}
                 target="_blank"
-                rel="noopener noreferrer"
+                rel="noopener noreferrer sponsored"
                 className="btn-gold"
                 style={{ width: '100%' }}
                 onClick={() => onAdClick(ad)}

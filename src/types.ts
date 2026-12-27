@@ -220,12 +220,117 @@ export interface AdPlacement {
   createdAt: string;
 }
 
+export interface AdSettings {
+  id: string;
+  testMode: boolean;
+  adsensePublisherId: string;
+  adsenseFeedSlot: string;
+  adsenseVideoSlot: string;
+  adsenseSidebarSlot: string;
+  admobIosAppId: string;
+  admobAndroidAppId: string;
+  admobIosRewardedUnit: string;
+  admobAndroidRewardedUnit: string;
+  admobIosNativeUnit: string;
+  admobAndroidNativeUnit: string;
+  feedAdInterval: number; // 6 to 10
+  enableFeedAds: boolean;
+  enableVideoAds: boolean;
+  enableSidebarAds: boolean;
+  enableRewardedAds: boolean;
+  campaignDailyPriceCents: number;
+  campaignMinDays: number;
+  campaignMaxDays: number;
+  updatedAt?: string;
+}
+
+export const DEFAULT_AD_SETTINGS: AdSettings = {
+  id: 'global',
+  testMode: true,
+  adsensePublisherId: '',
+  adsenseFeedSlot: '',
+  adsenseVideoSlot: '',
+  adsenseSidebarSlot: '',
+  admobIosAppId: '',
+  admobAndroidAppId: '',
+  admobIosRewardedUnit: '',
+  admobAndroidRewardedUnit: '',
+  admobIosNativeUnit: '',
+  admobAndroidNativeUnit: '',
+  feedAdInterval: 7,
+  enableFeedAds: true,
+  enableVideoAds: true,
+  enableSidebarAds: true,
+  enableRewardedAds: true,
+  campaignDailyPriceCents: 1500, // $15/day default
+  campaignMinDays: 3,
+  campaignMaxDays: 30,
+};
+
+export interface BusinessCampaign {
+  id: string;
+  advertiserUid: string;
+  businessName: string;
+  contactEmail: string;
+  headline: string;
+  body: string;
+  ctaText: string;
+  targetUrl: string;
+  mediaType: 'photo' | 'video';
+  mediaUrl: string;
+  storagePath: string;
+  placement: 'feed' | 'video_interstitial' | 'sidebar';
+  durationDays: number;
+  priceCents: number;
+  paymentStatus: 'unpaid' | 'test_checkout' | 'paid' | 'refunded';
+  stripeSessionId: string;
+  approvalStatus: 'pending_review' | 'approved' | 'rejected' | 'paused' | 'completed';
+  impressions: number;
+  clicks: number;
+  startsAt?: string;
+  endsAt?: string;
+  createdAt: string;
+}
+
+export interface AdTelemetryDailyRow {
+  day: string;
+  network: 'adsense' | 'admob' | 'business_sponsored' | 'rewarded' | 'test';
+  placement: string;
+  requests: number;
+  impressions: number;
+  clicks: number;
+  verifiedRevenueCents: number;
+  reportSource?: string;
+}
+
+export interface UserCosmetics {
+  uid: string;
+  unlockedItems: string[];
+  equippedFrame: string;
+  equippedBadge: string;
+  equippedAura: string;
+  rewardedViewsCount: number;
+  lastRewardAt?: string;
+  updatedAt?: string;
+}
+
+export interface DirectMessage {
+  id: string;
+  senderId: string;
+  recipientId: string;
+  body: string;
+  read: boolean;
+  createdAt: string;
+}
+
 export type ActiveTab =
   | 'feed'
   | 'challenges'
   | 'battles'
   | 'teams'
   | 'leaderboard'
+  | 'messages'
+  | 'advertise'
   | 'analytics'
   | 'profile'
   | 'admin';

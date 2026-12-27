@@ -13,6 +13,8 @@ import {
   Camera,
   Trophy,
   Send,
+  MessageSquare,
+  Sparkles,
 } from 'lucide-react';
 import {
   BADGE_CATALOG,
@@ -21,8 +23,10 @@ import {
   PublicProfile,
   Submission,
   Team,
+  UserCosmetics,
 } from '../types';
 import { formatDuration } from '../utils/videoProcess';
+import { getCosmeticById } from '../utils/adNetwork';
 import { PostActionMenu } from './PostMenuModals';
 
 interface UserSearchModalProps {
@@ -298,6 +302,7 @@ export const FollowListModal: React.FC<FollowListModalProps> = ({
 
 interface CreatorProfileModalProps {
   creator: PublicProfile;
+  cosmetics?: UserCosmetics | null;
   globalRank: number;
   posts: Submission[];
   followersCount: number;
@@ -313,6 +318,7 @@ interface CreatorProfileModalProps {
   onClose: () => void;
   onFollow: (targetUid: string) => Promise<void>;
   onOpenFollowList: (uid: string, tab: 'followers' | 'following') => void;
+  onMessageUser: (uid: string) => void;
   onSendGameInvite: (targetProfile: PublicProfile, gameLabel: string, targetTab: string) => Promise<void>;
   onEditCaption: (sub: Submission) => void;
   onDeletePost: (sub: Submission) => void;
@@ -323,6 +329,7 @@ interface CreatorProfileModalProps {
 
 export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
   creator,
+  cosmetics,
   globalRank,
   posts,
   followersCount,
@@ -338,6 +345,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
   onClose,
   onFollow,
   onOpenFollowList,
+  onMessageUser,
   onSendGameInvite,
   onEditCaption,
   onDeletePost,
@@ -350,6 +358,10 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
   const [inviteChoice, setInviteChoice] = useState('battle');
   const [sendingInvite, setSendingInvite] = useState(false);
   const [mediaTab, setMediaTab] = useState<'all' | 'video' | 'photo'>('all');
+
+  const equippedFrame = getCosmeticById(cosmetics?.equippedFrame);
+  const equippedBadge = getCosmeticById(cosmetics?.equippedBadge);
+  const equippedAura = getCosmeticById(cosmetics?.equippedAura);
 
   const filteredPosts = useMemo(
     () => posts.filter((p) => (mediaTab === 'all' ? true : p.mediaType === mediaTab)),
@@ -387,15 +399,23 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
     <div className="cq-modal-backdrop" onClick={onClose}>
       <div className="cq-modal" style={{ maxWidth: 680 }} onClick={(e) => e.stopPropagation()}>
         <div
-          className={`banner-${creator.bannerTheme || 'obsidian-purple'}`}
+          className={`banner-${creator.bannerTheme || 'obsidian-purple'} ${equippedAura?.cssClass || ''}`}
           style={{ borderRadius: 16, padding: 18, marginBottom: 16, border: '1px solid rgba(168,85,247,0.4)' }}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
               {creator.avatarUrl ? (
-                <img src={creator.avatarUrl} alt={creator.displayName} className="cq-avatar" style={{ width: 64, height: 64 }} />
+                <img
+                  src={creator.avatarUrl}
+                  alt={creator.displayName}
+                  className={`cq-avatar ${equippedFrame?.cssClass || ''}`}
+                  style={{ width: 64, height: 64 }}
+                />
               ) : (
-                <div className="cq-avatar" style={{ width: 64, height: 64, fontSize: '1.45rem' }}>
+                <div
+                  className={`cq-avatar ${equippedFrame?.cssClass || ''}`}
+                  style={{ width: 64, height: 64, fontSize: '1.45rem' }}
+                >
                   {(creator.displayName || 'C')[0].toUpperCase()}
                 </div>
               )}
@@ -403,6 +423,11 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.35rem' }}>{creator.displayName}</h2>
                   <span className="cq-pill gold">LVL {creator.level || 1}</span>
+                  {equippedBadge && (
+                    <span className={`cq-pill ${equippedBadge.tier} ${equippedBadge.cssClass}`}>
+                      <Sparkles size={11} /> {equippedBadge.name}
+                    </span>
+                  )}
                   {globalRank > 0 && (
                     <span className="cq-pill blue">
                       <Trophy size={11} /> #{globalRank}
@@ -467,6 +492,16 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
               >
                 {isFollowing ? <UserCheck size={15} /> : <UserPlus size={15} />}
                 {isFollowing ? 'Following' : 'Follow'}
+              </button>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => {
+                  onClose();
+                  onMessageUser(creator.uid);
+                }}
+              >
+                <MessageSquare size={15} /> Message
               </button>
               <button
                 type="button"
