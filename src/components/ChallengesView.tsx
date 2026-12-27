@@ -1,10 +1,9 @@
 import React, { useState } from 'react';
-import { Flame, Plus, Clock, Zap, Award, Sparkles, X, ExternalLink } from 'lucide-react';
-import { AdPlacement, CHALLENGE_CATEGORIES, Challenge, ChallengeCategory } from '../types';
+import { Flame, Plus, Clock, Zap, Award, Sparkles, X } from 'lucide-react';
+import { CHALLENGE_CATEGORIES, Challenge, ChallengeCategory } from '../types';
 
 interface ChallengesViewProps {
   challenges: Challenge[];
-  ads: AdPlacement[];
   isAdmin: boolean;
   onEnterChallenge: (challenge: Challenge) => void;
   onCreateChallenge: (payload: {
@@ -15,16 +14,13 @@ interface ChallengesViewProps {
     sponsorName?: string;
     durationDays: number;
   }) => Promise<void>;
-  onAdClick: (ad: AdPlacement) => void;
 }
 
 export const ChallengesView: React.FC<ChallengesViewProps> = ({
   challenges,
-  ads,
   isAdmin,
   onEnterChallenge,
   onCreateChallenge,
-  onAdClick,
 }) => {
   const [typeFilter, setTypeFilter] = useState<'all' | 'daily' | 'weekly' | 'community' | 'sponsored'>('all');
   const [catFilter, setCatFilter] = useState<string>('All');
@@ -44,8 +40,6 @@ export const ChallengesView: React.FC<ChallengesViewProps> = ({
     if (catFilter !== 'All' && c.category !== catFilter) return false;
     return true;
   });
-
-  const challengeAds = ads.filter((a) => a.active && a.placement === 'challenges');
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -110,30 +104,6 @@ export const ChallengesView: React.FC<ChallengesViewProps> = ({
           </button>
         ))}
       </div>
-
-      {challengeAds.length > 0 && (
-        <div className="cq-grid-2" style={{ marginBottom: 18 }}>
-          {challengeAds.map((ad) => (
-            <div key={ad.id} className="cq-card" style={{ borderColor: 'rgba(245, 197, 66, 0.45)' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                <span className="cq-pill gold">Sponsored Spotlight</span>
-                <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>{ad.sponsorName}</span>
-              </div>
-              <h3 style={{ fontFamily: 'var(--font-display)', fontSize: '1.05rem', marginBottom: 4 }}>{ad.title}</h3>
-              <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginBottom: 10 }}>{ad.body}</p>
-              <a
-                href={ad.targetUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="btn-gold"
-                onClick={() => onAdClick(ad)}
-              >
-                {ad.ctaText} <ExternalLink size={14} />
-              </a>
-            </div>
-          ))}
-        </div>
-      )}
 
       {activeChallenges.length === 0 ? (
         <div className="cq-empty">

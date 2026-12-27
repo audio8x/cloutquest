@@ -8,7 +8,6 @@ import {
   UserCheck,
   Sparkles,
   Flame,
-  ExternalLink,
   Plus,
   Send,
   X,
@@ -24,9 +23,6 @@ import {
   Users,
 } from 'lucide-react';
 import {
-  AdPlacement,
-  AdSettings,
-  BusinessCampaign,
   CHALLENGE_CATEGORIES,
   CommentItem,
   PublicProfile,
@@ -43,9 +39,7 @@ import {
   setQualityMode,
   VideoQualityMode,
 } from '../utils/videoFeedCache';
-import { ConsentChoice } from '../utils/adNetwork';
 import { PostActionMenu } from './PostMenuModals';
-import { SponsoredAdCard } from './SponsoredAdCard';
 
 interface VerticalVideoPlayerProps {
   submission: Submission;
@@ -446,11 +440,6 @@ interface DiscoveryFeedProps {
   bookmarkedIds: Set<string>;
   votedSubmissionIds: Set<string>;
   followingIds: Set<string>;
-  ads: AdPlacement[];
-  adSettings: AdSettings;
-  businessCampaigns: BusinessCampaign[];
-  consent: ConsentChoice;
-  hiddenAdIds: Set<string>;
   currentUserId?: string;
   currentProfile?: PublicProfile | null;
   isAdmin?: boolean;
@@ -466,11 +455,6 @@ interface DiscoveryFeedProps {
   onOpenUserSearch: () => void;
   onReport: (targetType: 'submission' | 'comment', targetId: string, targetAuthorId: string) => void;
   onOpenSubmitModal: (mode?: 'video' | 'photo') => void;
-  onAdClick: (ad: AdPlacement) => void;
-  onHideAd: (adKey: string) => void;
-  onReportAd: (adKey: string, label: string) => void;
-  onOpenPrivacy: () => void;
-  onOpenBusinessPortal: () => void;
 }
 
 export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
@@ -481,11 +465,6 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
   bookmarkedIds,
   votedSubmissionIds,
   followingIds,
-  ads,
-  adSettings,
-  businessCampaigns,
-  consent,
-  hiddenAdIds,
   currentUserId,
   isAdmin = false,
   onLike,
@@ -500,11 +479,6 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
   onOpenUserSearch,
   onReport,
   onOpenSubmitModal,
-  onAdClick,
-  onHideAd,
-  onReportAd,
-  onOpenPrivacy,
-  onOpenBusinessPortal,
 }) => {
   const [feedScope, setFeedScope] = useState<'for_you' | 'following'>('for_you');
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
@@ -652,8 +626,6 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
       return next;
     });
   };
-
-  const feedAds = ads.filter((a) => a.active && a.placement === 'feed');
 
   const handleSendComment = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -811,49 +783,28 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
             </div>
           ) : (
             <div ref={scrollerRef} className="cq-vertical-scroller">
-              {(() => {
-                const interval = Math.min(10, Math.max(6, adSettings.feedAdInterval || 7));
-                const feedCampaigns = businessCampaigns.filter(
-                  (c) => (c.placement === 'feed' || c.placement === 'video_interstitial') && !hiddenAdIds.has(c.id)
-                );
-                const videoCampaigns = businessCampaigns.filter(
-                  (c) => c.placement === 'video_interstitial' && !hiddenAdIds.has(c.id)
-                );
-                return filtered.map((sub, idx) => {
-                  const isLiked = likedIds.has(sub.id);
-                  const isBookmarked = bookmarkedIds.has(sub.id);
-                  const isVoted = votedSubmissionIds.has(sub.id);
-                  const isFollowing = followingIds.has(sub.authorId);
-                  const isOwn = currentUserId === sub.authorId;
-                  const canManage = isOwn || isAdmin;
-                  const isVideo = sub.mediaType === 'video' && Boolean(sub.videoUrl);
-                  const isActive = idx === activeIndex;
-                  // Only mount live <video> elements for active, previous 1, and next 2 cards!
-                  const isNearby = idx >= activeIndex - 1 && idx <= activeIndex + 2;
+              {filtered.map((sub, idx) => {
+                const isLiked = likedIds.has(sub.id);
+                const isBookmarked = bookmarkedIds.has(sub.id);
+                const isVoted = votedSubmissionIds.has(sub.id);
+                const isFollowing = followingIds.has(sub.authorId);
+                const isOwn = currentUserId === sub.authorId;
+                const canManage = isOwn || isAdmin;
+                const isVideo = sub.mediaType === 'video' && Boolean(sub.videoUrl);
+                const isActive = idx === activeIndex;
+                // Only mount live <video> elements for active, previous 1, and next 2 cards!
+                const isNearby = idx >= activeIndex - 1 && idx <= activeIndex + 2;
 
-                  // Interleave a clearly labeled Sponsored ad every 6-10 posts (capped at 6 per feed to prevent excessive ads)
-                  const adNumber = (idx + 1) / interval;
-                  const isAdBoundary = (idx + 1) % interval === 0 && adNumber <= 6;
-                  const isVideoSlot = mediaFilter === 'video' || isVideo;
-                  const slotEnabled = isVideoSlot ? adSettings.enableVideoAds : adSettings.enableFeedAds;
-                  const slotKey = `cq-feed-slot-${isVideoSlot ? 'vid' : 'nat'}-${adNumber}`;
-                  const pool = isVideoSlot && videoCampaigns.length > 0 ? videoCampaigns : feedCampaigns;
-                  const pickedCampaign = pool.length > 0 ? pool[(adNumber - 1) % pool.length] : null;
-                  const showInterleavedAd =
-                    isAdBoundary &&
-                    slotEnabled &&
-                    !hiddenAdIds.has(pickedCampaign?.id || slotKey);
-
-                  return (
-                    <React.Fragment key={sub.id}>
-                      <article
-                        data-reel-index={idx}
-                        ref={(el) => {
-                          if (el) cardRefs.current.set(idx, el);
-                          else cardRefs.current.delete(idx);
-                        }}
-                        className="cq-reel-card"
-                      >
+                return (
+                  <article
+                    key={sub.id}
+                    data-reel-index={idx}
+                    ref={(el) => {
+                      if (el) cardRefs.current.set(idx, el);
+                      else cardRefs.current.delete(idx);
+                    }}
+                    className="cq-reel-card"
+                  >
                         {isVideo ? (
                           <VerticalVideoPlayer
                             submission={sub}
@@ -1032,25 +983,9 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
                             <span>• {new Date(sub.createdAt).toLocaleDateString()}</span>
                           </div>
                         </div>
-                      </article>
-
-                      {showInterleavedAd && (
-                        <SponsoredAdCard
-                          variant={isVideoSlot ? 'video_interstitial' : 'feed_reel'}
-                          adSettings={adSettings}
-                          consent={consent}
-                          campaign={pickedCampaign}
-                          slotKey={slotKey}
-                          onHideAd={onHideAd}
-                          onReportAd={onReportAd}
-                          onOpenPrivacy={onOpenPrivacy}
-                          onOpenBusinessPortal={onOpenBusinessPortal}
-                        />
-                      )}
-                    </React.Fragment>
-                  );
-                });
-              })()}
+                  </article>
+                );
+              })}
             </div>
           )}
         </div>
@@ -1063,30 +998,12 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
               <h3 style={{ fontFamily: 'var(--font-display)', fontSize: '1.05rem' }}>100% Free &amp; Fair Play</h3>
             </div>
             <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              Unlimited uploads, free direct messaging, following, and anti-bot verified community voting — with zero subscriptions or paywalls.
+              Unlimited uploads, free direct messaging, following, and anti-bot verified community voting — completely free and ad-free.
             </p>
             <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid rgba(255,255,255,0.08)', fontSize: '0.78rem', color: 'var(--gold-400)' }}>
               XP &amp; leaderboard points carry no monetary value.
             </div>
           </div>
-
-          {adSettings.enableSidebarAds && !hiddenAdIds.has('cq-sidebar-companion') && (
-            <SponsoredAdCard
-              variant="sidebar"
-              adSettings={adSettings}
-              consent={consent}
-              campaign={
-                businessCampaigns.find((c) => c.placement === 'sidebar' && !hiddenAdIds.has(c.id)) ||
-                businessCampaigns.find((c) => !hiddenAdIds.has(c.id)) ||
-                null
-              }
-              slotKey="cq-sidebar-companion"
-              onHideAd={onHideAd}
-              onReportAd={onReportAd}
-              onOpenPrivacy={onOpenPrivacy}
-              onOpenBusinessPortal={onOpenBusinessPortal}
-            />
-          )}
 
           <div className="cq-card">
             <span className="cq-pill gold" style={{ marginBottom: 10 }}>Video &amp; Photo Studio</span>
@@ -1097,27 +1014,6 @@ export const DiscoveryFeed: React.FC<DiscoveryFeedProps> = ({
               Record directly from your iPhone or Android camera or upload MP4/MOV clips (5s–3m, up to 100 MB). Videos stream progressively with automatic 720p/480p quality adaptation and next-video preloading.
             </p>
           </div>
-
-          {feedAds.map((ad) => (
-            <div key={ad.id} className="cq-card" style={{ borderColor: 'rgba(245, 197, 66, 0.42)' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                <span className="cq-pill gold">Sponsored</span>
-                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{ad.sponsorName}</span>
-              </div>
-              <h4 style={{ fontFamily: 'var(--font-display)', fontSize: '1.02rem', marginBottom: 6 }}>{ad.title}</h4>
-              <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginBottom: 12 }}>{ad.body}</p>
-              <a
-                href={ad.targetUrl}
-                target="_blank"
-                rel="noopener noreferrer sponsored"
-                className="btn-gold"
-                style={{ width: '100%' }}
-                onClick={() => onAdClick(ad)}
-              >
-                {ad.ctaText} <ExternalLink size={14} />
-              </a>
-            </div>
-          ))}
         </aside>
       </div>
 

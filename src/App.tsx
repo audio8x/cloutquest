@@ -17,13 +17,10 @@ import {
   Flag,
   X,
   CheckCheck,
-  ExternalLink,
   Search,
   Heart,
   MessageCircle,
   MessageSquare,
-  Megaphone,
-  Lock,
   AtSign,
   UserPlus,
 } from 'lucide-react';
@@ -39,8 +36,6 @@ import {
   castSupabaseVideoVote,
   createSupabaseNotification,
   deleteSupabaseVideoEntry,
-  fetchActiveBusinessCampaigns,
-  fetchAdSettings,
   fetchAllUserCosmetics,
   fetchMyDirectMessages,
   fetchMySupabaseEngagements,
@@ -66,14 +61,10 @@ import {
 } from './supabase';
 import {
   ActiveTab,
-  AdPlacement,
-  AdSettings,
   Battle,
-  BusinessCampaign,
   Challenge,
   ChallengeCategory,
   CommentItem,
-  DEFAULT_AD_SETTINGS,
   DirectMessage,
   FollowEdge,
   NotificationItem,
@@ -85,15 +76,7 @@ import {
   xpProgressForLevel,
 } from './types';
 import { apiRequest, generateInteractionProof } from './utils/api';
-import {
-  ConsentChoice,
-  CosmeticItemDef,
-  ensureAdSenseLoaded,
-  getHiddenAdIds,
-  getStoredConsent,
-  hideAdIdLocally,
-  saveConsentChoice,
-} from './utils/adNetwork';
+import { CosmeticItemDef } from './utils/adNetwork';
 import { DiscoveryFeed } from './components/DiscoveryFeed';
 import { ChallengesView } from './components/ChallengesView';
 import { BattlesView } from './components/BattlesView';
@@ -102,9 +85,7 @@ import { LeaderboardView } from './components/LeaderboardView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { ProfileView } from './components/ProfileView';
 import { AdminDashboardView } from './components/AdminDashboardView';
-import { BusinessAdPortalView } from './components/BusinessAdPortalView';
 import { MessagesView } from './components/MessagesView';
-import { PrivacyConsentBanner, PrivacyPolicyModal } from './components/PrivacyConsentModal';
 import { RewardedCosmeticsModal } from './components/RewardedCosmeticsModal';
 import { SubmitEntryModal } from './components/SubmitEntryModal';
 import { DeleteConfirmModal, EditCaptionModal } from './components/PostMenuModals';
@@ -138,7 +119,6 @@ export default function App() {
   const [supabaseComments, setSupabaseComments] = useState<CommentItem[]>([]);
   const [battles, setBattles] = useState<Battle[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
-  const [ads, setAds] = useState<AdPlacement[]>([]);
   const [firestoreNotifications, setFirestoreNotifications] = useState<NotificationItem[]>([]);
   const [supabaseNotifications, setSupabaseNotifications] = useState<NotificationItem[]>([]);
   const [firestoreLikedIds, setFirestoreLikedIds] = useState<Set<string>>(new Set());
@@ -152,14 +132,9 @@ export default function App() {
   const [inviteUses, setInviteUses] = useState<number>(0);
   const [myReportsCount, setMyReportsCount] = useState<number>(0);
 
-  const [adSettings, setAdSettings] = useState<AdSettings>(DEFAULT_AD_SETTINGS);
-  const [businessCampaigns, setBusinessCampaigns] = useState<BusinessCampaign[]>([]);
   const [cosmeticsByUid, setCosmeticsByUid] = useState<Record<string, UserCosmetics>>({});
   const [directMessages, setDirectMessages] = useState<DirectMessage[]>([]);
   const [activeMessagePartnerUid, setActiveMessagePartnerUid] = useState<string | null>(null);
-  const [consent, setConsent] = useState<ConsentChoice>(() => getStoredConsent());
-  const [hiddenAdIds, setHiddenAdIds] = useState<Set<string>>(() => getHiddenAdIds());
-  const [showPrivacyModal, setShowPrivacyModal] = useState(false);
   const [showCosmeticVault, setShowCosmeticVault] = useState(false);
 
   const [showSubmitModal, setShowSubmitModal] = useState(false);
@@ -217,7 +192,7 @@ export default function App() {
   };
 
   const refreshSupabaseFeed = useCallback(async () => {
-    const [videos, vidComments, sbProfiles, sbFollows, srvDeleted, cfg, camps, cosmetics] = await Promise.all([
+    const [videos, vidComments, sbProfiles, sbFollows, srvDeleted, cosmetics] = await Promise.all([
       fetchSupabaseVideoEntries().catch(() => null),
       fetchSupabaseVideoComments().catch(() => null),
       fetchSupabaseProfiles().catch(() => null),
@@ -225,16 +200,12 @@ export default function App() {
       fetch('/api/submissions/deleted-ids')
         .then((r) => (r.ok ? r.json() : null))
         .catch(() => null),
-      fetchAdSettings().catch(() => null),
-      fetchActiveBusinessCampaigns().catch(() => null),
       fetchAllUserCosmetics().catch(() => null),
     ]);
     if (videos) setSupabaseVideos(videos);
     if (vidComments) setSupabaseComments(vidComments);
     if (sbProfiles) setSupabaseProfiles(sbProfiles);
     if (sbFollows) setSupabaseFollows(sbFollows);
-    if (cfg) setAdSettings(cfg);
-    if (camps) setBusinessCampaigns(camps);
     if (cosmetics) setCosmeticsByUid(cosmetics);
     if (srvDeleted && Array.isArray(srvDeleted.ids) && srvDeleted.ids.length > 0) {
       setDeletedLegacyIds((prev) => {
@@ -253,38 +224,11 @@ export default function App() {
     }
   }, []);
 
-  // Capture ?invite=CODE and ?stripe_checkout=status from URL
+  // Capture ?invite=CODE from URL
   const pendingInviteCode = useMemo(() => {
     const params = new URLSearchParams(window.location.search);
     return (params.get('invite') || '').trim().toUpperCase();
   }, []);
-
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const checkoutState = params.get('stripe_checkout');
-    if (checkoutState === 'success') {
-      notify('Stripe payment completed! Your sponsored campaign is now queued for owner approval.');
-      setActiveTab('advertise');
-      params.delete('stripe_checkout');
-      params.delete('campaign');
-      const clean = params.toString();
-      window.history.replaceState({}, '', `${window.location.pathname}${clean ? `?${clean}` : ''}`);
-    } else if (checkoutState === 'cancelled') {
-      notify('Stripe checkout was cancelled. Your campaign draft remains unpaid.', true);
-      setActiveTab('advertise');
-      params.delete('stripe_checkout');
-      params.delete('campaign');
-      const clean = params.toString();
-      window.history.replaceState({}, '', `${window.location.pathname}${clean ? `?${clean}` : ''}`);
-    }
-  }, []);
-
-  // Load Google AdSense lazily on browser idle once user picks consent preference
-  useEffect(() => {
-    if (consent !== 'unset' && adSettings.adsensePublisherId) {
-      ensureAdSenseLoaded(adSettings, consent);
-    }
-  }, [consent, adSettings]);
 
   // PWA install prompt listener
   useEffect(() => {
@@ -357,11 +301,6 @@ export default function App() {
         collection(db, 'teams'),
         (snap) => setTeams(snap.docs.map((d) => d.data() as Team)),
         (err) => handleFirestoreError(err, OperationType.LIST, 'teams')
-      ),
-      onSnapshot(
-        query(collection(db, 'ads'), where('active', '==', true)),
-        (snap) => setAds(snap.docs.map((d) => d.data() as AdPlacement)),
-        (err) => handleFirestoreError(err, OperationType.LIST, 'ads')
       ),
     ];
 
@@ -723,7 +662,6 @@ export default function App() {
     () => submissions.filter((s) => bookmarkedIds.has(s.id)),
     [submissions, bookmarkedIds]
   );
-  const sidebarAds = ads.filter((a) => a.active && a.placement === 'sidebar');
 
   const getActorIdentity = () => {
     const user = auth.currentUser;
@@ -1380,33 +1318,6 @@ export default function App() {
     ]);
   };
 
-  const handleAdClick = (ad: AdPlacement) => {
-    apiRequest(`/api/ads/${ad.id}/click`, { method: 'POST', requireAuth: false }).catch(() => {});
-  };
-
-  const handleChooseConsent = (choice: 'personalized' | 'non_personalized') => {
-    saveConsentChoice(choice);
-    setConsent(choice);
-    if (adSettings.adsensePublisherId) {
-      ensureAdSenseLoaded(adSettings, choice);
-    }
-    notify(
-      choice === 'personalized'
-        ? 'Ad preference saved: Personalized ads enabled.'
-        : 'Ad preference saved: Non-personalized ads only.'
-    );
-  };
-
-  const handleHideAd = (adKey: string) => {
-    setHiddenAdIds(hideAdIdLocally(adKey));
-    notify('Ad hidden from your feed.');
-  };
-
-  const handleReportAd = (adKey: string, label: string) => {
-    setHiddenAdIds(hideAdIdLocally(adKey));
-    notify(`Reported "${label}" to CloutQuest ad safety and hid it from your feed.`);
-  };
-
   const myCosmetics: UserCosmetics = useMemo(() => {
     if (firebaseUser && cosmeticsByUid[firebaseUser.uid]) {
       return cosmeticsByUid[firebaseUser.uid];
@@ -1575,44 +1486,18 @@ export default function App() {
           <button className={`cq-nav-btn ${activeTab === 'profile' ? 'active' : ''}`} onClick={() => setActiveTab('profile')}>
             <UserIcon size={18} /> Profile &amp; Cosmetics
           </button>
-          <button
-            id="sidebar-advertise-btn"
-            className={`cq-nav-btn ${activeTab === 'advertise' ? 'active' : ''}`}
-            onClick={() => setActiveTab('advertise')}
-          >
-            <Megaphone size={18} /> Advertise (Business)
-          </button>
           {isAdmin && (
             <button
               id="admin-nav-btn"
               className={`cq-nav-btn admin-tab ${activeTab === 'admin' ? 'active' : ''}`}
               onClick={() => setActiveTab('admin')}
             >
-              <Shield size={18} /> Owner Revenue
+              <Shield size={18} /> Owner Dashboard
             </button>
           )}
         </nav>
 
-        {sidebarAds.map((ad) => (
-          <div key={ad.id} className="cq-hud-card" style={{ borderColor: 'rgba(245,197,66,0.35)' }}>
-            <span className="cq-pill gold" style={{ alignSelf: 'flex-start' }}>Sponsored</span>
-            <div style={{ fontWeight: 700, fontSize: '0.84rem' }}>{ad.title}</div>
-            <a
-              href={ad.targetUrl}
-              target="_blank"
-              rel="noopener noreferrer sponsored"
-              style={{ fontSize: '0.78rem', display: 'inline-flex', alignItems: 'center', gap: 4 }}
-              onClick={() => handleAdClick(ad)}
-            >
-              {ad.ctaText} <ExternalLink size={12} />
-            </a>
-          </div>
-        ))}
-
         <div style={{ marginTop: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <button className="btn-ghost" style={{ width: '100%', fontSize: '0.78rem' }} onClick={() => setShowPrivacyModal(true)}>
-            <Lock size={13} /> Privacy &amp; Ad Choices
-          </button>
           <button className="btn-ghost" style={{ width: '100%', fontSize: '0.8rem' }} onClick={handleInstallApp}>
             <Download size={14} /> Install App (iOS / Android)
           </button>
@@ -1639,7 +1524,7 @@ export default function App() {
               </span>
             </div>
             <span className="cq-pill muted" style={{ fontSize: '0.7rem' }}>
-              100% Free Forever • Ad-Supported Arena
+              100% Free &amp; Ad-Free Arena
             </span>
           </div>
 
@@ -1683,24 +1568,13 @@ export default function App() {
               )}
             </button>
 
-            <button
-              id="topbar-advertise-btn"
-              className="btn-ghost"
-              style={{ padding: '8px 10px' }}
-              aria-label="Business Advertising Portal"
-              title="Advertise your business"
-              onClick={() => setActiveTab('advertise')}
-            >
-              <Megaphone size={16} color="#f5c542" />
-            </button>
-
             {isAdmin && (
               <button
                 className="btn-gold"
                 style={{ padding: '7px 12px', fontSize: '0.78rem' }}
                 onClick={() => setActiveTab('admin')}
               >
-                <Shield size={14} /> Owner
+                <Shield size={14} /> Admin
               </button>
             )}
 
@@ -1784,11 +1658,6 @@ export default function App() {
               bookmarkedIds={bookmarkedIds}
               votedSubmissionIds={votedSubmissionIds}
               followingIds={followingIds}
-              ads={ads}
-              adSettings={adSettings}
-              businessCampaigns={businessCampaigns}
-              consent={consent}
-              hiddenAdIds={hiddenAdIds}
               currentUserId={firebaseUser?.uid}
               currentProfile={profile}
               isAdmin={isAdmin}
@@ -1810,18 +1679,12 @@ export default function App() {
                 setSubmitMode(mode);
                 setShowSubmitModal(true);
               }}
-              onAdClick={handleAdClick}
-              onHideAd={handleHideAd}
-              onReportAd={handleReportAd}
-              onOpenPrivacy={() => setShowPrivacyModal(true)}
-              onOpenBusinessPortal={() => setActiveTab('advertise')}
             />
           )}
 
           {activeTab === 'challenges' && (
             <ChallengesView
               challenges={challenges}
-              ads={ads}
               isAdmin={isAdmin}
               onEnterChallenge={(c) => {
                 setSubmitChallengeId(c.id);
@@ -1829,7 +1692,6 @@ export default function App() {
                 setShowSubmitModal(true);
               }}
               onCreateChallenge={handleCreateChallenge}
-              onAdClick={handleAdClick}
             />
           )}
 
@@ -1884,17 +1746,6 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'advertise' && (
-            <BusinessAdPortalView
-              currentUserId={firebaseUser?.uid}
-              currentEmail={firebaseUser?.email || account?.email || ''}
-              adSettings={adSettings}
-              onSignIn={ensureSignedIn}
-              onNotify={notify}
-              onCampaignsChanged={() => void refreshSupabaseFeed()}
-            />
-          )}
-
           {activeTab === 'analytics' && (
             <AnalyticsView profile={profile} submissions={submissions} onSignIn={ensureSignedIn} />
           )}
@@ -1904,7 +1755,6 @@ export default function App() {
               account={account ? { ...account, referralCount: Math.max(account.referralCount || 0, inviteUses) } : null}
               profile={profile}
               cosmetics={myCosmetics}
-              rewardedAdsEnabled={adSettings.enableRewardedAds}
               mySubmissions={mySubmissions}
               bookmarkedSubmissions={bookmarkedSubmissions}
               bookmarkedIds={bookmarkedIds}
@@ -1926,13 +1776,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'admin' && isAdmin && (
-            <AdminDashboardView
-              onNotify={notify}
-              onAdConfigUpdated={(next) => setAdSettings(next)}
-              onCampaignsUpdated={() => void refreshSupabaseFeed()}
-            />
-          )}
+          {activeTab === 'admin' && isAdmin && <AdminDashboardView onNotify={notify} />}
 
           {/* Subtle status summary for active user reports */}
           {myReportsCount > 0 && activeTab === 'profile' && (
@@ -1940,35 +1784,6 @@ export default function App() {
               Moderation reports submitted by you: {myReportsCount}
             </div>
           )}
-
-          {/* Footer compliance links for Google AdSense approval */}
-          <footer
-            style={{
-              marginTop: 28,
-              paddingTop: 14,
-              borderTop: '1px solid rgba(255,255,255,0.07)',
-              display: 'flex',
-              flexWrap: 'wrap',
-              gap: 14,
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              fontSize: '0.76rem',
-              color: 'var(--text-muted)',
-            }}
-          >
-            <span>CloutQuest • 100% Free Social Arena • Zero Subscriptions</span>
-            <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
-              <button type="button" style={{ color: 'var(--blue-400)', fontWeight: 600 }} onClick={() => setShowPrivacyModal(true)}>
-                Privacy Policy &amp; Ad Consent
-              </button>
-              <button type="button" style={{ color: 'var(--gold-400)', fontWeight: 600 }} onClick={() => setActiveTab('advertise')}>
-                Advertise Your Business
-              </button>
-              <a href="/ads.txt" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--text-secondary)' }}>
-                ads.txt
-              </a>
-            </div>
-          </footer>
         </main>
       </div>
 
@@ -2262,34 +2077,15 @@ export default function App() {
         </div>
       )}
 
-      {/* Voluntary Rewarded Cosmetic Vault Modal */}
+      {/* Free Cosmetic Vault Modal */}
       {showCosmeticVault && (
         <RewardedCosmeticsModal
-          adSettings={adSettings}
-          consent={consent}
           cosmetics={myCosmetics}
           onUnlockAndEquip={handleUnlockCosmetic}
           onEquipExisting={handleEquipCosmetic}
           onClose={() => setShowCosmeticVault(false)}
-          onNotify={notify}
         />
       )}
-
-      {/* Privacy Policy & Ad Consent Modal */}
-      {showPrivacyModal && (
-        <PrivacyPolicyModal
-          consent={consent}
-          onChoose={handleChooseConsent}
-          onClose={() => setShowPrivacyModal(false)}
-        />
-      )}
-
-      {/* First-visit GDPR/CCPA Privacy & Ad Consent Banner */}
-      <PrivacyConsentBanner
-        consent={consent}
-        onChoose={handleChooseConsent}
-        onOpenPolicy={() => setShowPrivacyModal(true)}
-      />
 
       {toast && (
         <div className={`cq-toast ${toast.isError ? 'error' : ''}`} role="status">

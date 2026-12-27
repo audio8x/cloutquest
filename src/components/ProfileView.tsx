@@ -15,7 +15,6 @@ import {
   Camera,
   Bookmark,
   Swords,
-  Play,
 } from 'lucide-react';
 import {
   BADGE_CATALOG,
@@ -35,7 +34,6 @@ interface ProfileViewProps {
   account: UserAccount | null;
   profile: PublicProfile | null;
   cosmetics?: UserCosmetics | null;
-  rewardedAdsEnabled?: boolean;
   mySubmissions: Submission[];
   bookmarkedSubmissions: Submission[];
   bookmarkedIds: Set<string>;
@@ -74,7 +72,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   account,
   profile,
   cosmetics,
-  rewardedAdsEnabled = true,
   mySubmissions,
   bookmarkedSubmissions,
   bookmarkedIds,
@@ -510,27 +507,26 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <div className="cq-card" style={{ borderColor: 'rgba(245, 197, 66, 0.35)' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8 }}>
               <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.12rem', display: 'flex', alignItems: 'center', gap: 7 }}>
-                <Sparkles size={17} color="#f5c542" /> Voluntary Cosmetic Vault
+                <Sparkles size={17} color="#f5c542" /> Free Cosmetic Vault
               </h2>
-              <span className="cq-pill blue">100% Free App</span>
+              <span className="cq-pill blue">100% Free &amp; Ad-Free</span>
             </div>
             <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', lineHeight: 1.55, marginBottom: 10 }}>
-              CloutQuest has <strong>zero subscriptions, zero paywalls, and zero paid virtual currencies</strong>. All core features — unlimited uploads, free messaging, battles, and profile customization — stay free forever.
+              CloutQuest has <strong>zero ads, zero subscriptions, and zero paywalls</strong>. Customize your profile with animated avatar frames, badges, and glowing auras completely free.
             </p>
             <ul style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', paddingLeft: 18, lineHeight: 1.6, marginBottom: 12 }}>
-              <li>Voluntarily watch optional rewarded ads to unlock animated avatar frames, badges &amp; profile auras</li>
+              <li>Animated avatar frames, badges &amp; profile auras</li>
               <li>Unlocked cosmetics: <strong style={{ color: '#fff' }}>{cosmetics?.unlockedItems?.length || 0} / 8</strong></li>
-              <li>Purely cosmetic — zero cash value and never required to play</li>
+              <li>All core features, uploads &amp; messaging stay free forever</li>
             </ul>
             <button
               type="button"
               id="open-cosmetic-vault-btn"
               className="btn-gold"
               style={{ width: '100%' }}
-              disabled={!rewardedAdsEnabled && (cosmetics?.unlockedItems?.length || 0) === 0}
               onClick={onOpenCosmeticVault}
             >
-              <Play size={14} /> Open Voluntary Cosmetic Vault
+              <Sparkles size={14} /> Customize Frames &amp; Auras
             </button>
           </div>
         </div>
