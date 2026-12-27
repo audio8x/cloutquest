@@ -43,6 +43,7 @@ interface VideoEntryRow {
   author_handle: string;
   author_avatar?: string;
   caption: string;
+  media_type?: 'video' | 'photo';
   video_url: string;
   storage_path: string;
   poster_url?: string;
@@ -95,6 +96,12 @@ interface NotificationRow {
 }
 
 function rowToSubmission(r: VideoEntryRow): Submission {
+  const storagePath = r.storage_path || extractStoragePathFromUrl(r.video_url);
+  const isPhoto =
+    r.media_type === 'photo' ||
+    (r.mime_type || '').startsWith('image/') ||
+    /\.(jpe?g|webp|png)$/i.test(storagePath);
+
   return {
     id: r.id,
     challengeId: r.challenge_id,
@@ -105,12 +112,13 @@ function rowToSubmission(r: VideoEntryRow): Submission {
     authorHandle: r.author_handle,
     authorAvatar: r.author_avatar || '',
     caption: r.caption,
-    mediaType: 'video',
-    videoUrl: r.video_url,
-    storagePath: r.storage_path || extractStoragePathFromUrl(r.video_url),
+    mediaType: isPhoto ? 'photo' : 'video',
+    mediaDataUrl: isPhoto ? r.poster_url || r.video_url : undefined,
+    videoUrl: isPhoto ? undefined : r.video_url,
+    storagePath,
     posterDataUrl: r.poster_url || '',
-    videoDurationSec: Number(r.duration_sec) || 0,
-    videoMimeType: r.mime_type || 'video/mp4',
+    videoDurationSec: isPhoto ? 0 : Number(r.duration_sec) || 0,
+    videoMimeType: r.mime_type || (isPhoto ? 'image/jpeg' : 'video/mp4'),
     originalBytes: Number(r.original_bytes) || 0,
     compressedBytes: Number(r.compressed_bytes) || 0,
     teamId: r.team_id || '',
@@ -312,6 +320,110 @@ export async function insertSupabaseVideoEntry(payload: {
     throw new Error('Video saved but database did not return the published entry.');
   }
   return rowToSubmission(rows[0]);
+}
+
+function dataUrlToBlob(dataUrl: string): { blob: Blob; mime: 'image/jpeg' | 'image/webp'; ext: 'jpg' | 'webp' } {
+  const [header, b64] = dataUrl.split(',');
+  const isWebp = /image\/webp/i.test(header || '');
+  const mime: 'image/jpeg' | 'image/webp' = isWebp ? 'image/webp' : 'image/jpeg';
+  const ext: 'jpg' | 'webp' = isWebp ? 'webp' : 'jpg';
+  const bin = atob(b64 || '');
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return { blob: new Blob([bytes], { type: mime }), mime, ext };
+}
+
+function randomPostId(): string {
+  const bytes = new Uint8Array(10);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Uploads a compressed photo directly to Supabase Storage (cloutquest-videos/<uid>/<id>.jpg)
+ * and persists it in Supabase video_entries so photos support instant likes, comments,
+ * caption edits, and permanent storage + database deletion with zero Firestore write quota limits.
+ */
+export async function uploadPhotoAndInsertSupabase(payload: {
+  challengeId: string;
+  challengeTitle: string;
+  category: Submission['category'];
+  authorId: string;
+  authorName: string;
+  authorHandle: string;
+  authorAvatar: string;
+  caption: string;
+  mediaDataUrl: string;
+  originalBytes: number;
+  compressedBytes: number;
+  teamId?: string;
+}): Promise<Submission> {
+  if (!auth.currentUser) throw new Error('Please sign in with Google first.');
+  const id = randomPostId();
+  const { blob, mime, ext } = dataUrlToBlob(payload.mediaDataUrl);
+  const objectPath = `${payload.authorId}/${id}.${ext}`;
+
+  const authHeaders = await getSupabaseAuthHeaders(true);
+  const uploadRes = await fetch(`${SUPABASE_URL}/storage/v1/object/${VIDEO_BUCKET}/${objectPath}`, {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'Content-Type': mime,
+      'x-upsert': 'true',
+      'cache-control': '31536000',
+    },
+    body: blob,
+  });
+  if (!uploadRes.ok) {
+    const errText = await uploadRes.text().catch(() => '');
+    throw new Error(errText || `Photo storage upload failed (HTTP ${uploadRes.status}).`);
+  }
+
+  const publicUrl = getPublicStorageUrl(objectPath);
+  try {
+    const rows = await sbJson<VideoEntryRow[]>(
+      '/rest/v1/video_entries',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Prefer: 'return=representation',
+        },
+        body: JSON.stringify({
+          id,
+          challenge_id: payload.challengeId,
+          challenge_title: payload.challengeTitle,
+          category: payload.category,
+          author_id: payload.authorId,
+          author_name: payload.authorName,
+          author_handle: payload.authorHandle,
+          author_avatar: payload.authorAvatar || '',
+          caption: payload.caption,
+          video_url: publicUrl,
+          storage_path: objectPath,
+          poster_url: publicUrl,
+          mime_type: 'video/mp4',
+          duration_sec: 5,
+          original_bytes: payload.originalBytes,
+          compressed_bytes: blob.size || payload.compressedBytes,
+          team_id: payload.teamId || '',
+          like_count: 0,
+          vote_count: 0,
+          comment_count: 0,
+          share_count: 0,
+          status: 'active',
+        }),
+      },
+      true
+    );
+    if (!Array.isArray(rows) || rows.length === 0) {
+      throw new Error('Photo uploaded but database did not return the published entry.');
+    }
+    return rowToSubmission(rows[0]);
+  } catch (err) {
+    await deleteSupabaseStorageObject(objectPath);
+    throw err;
+  }
 }
 
 export async function updateSupabaseVideoCaption(entryId: string, caption: string): Promise<string> {

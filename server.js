@@ -704,7 +704,63 @@ app.patch('/api/submissions/:id', requireAuth, async (req, res) => {
   }
 });
 
-// 5a-3. Permanently Delete a Firestore Photo or Legacy Video Post (Author or Owner Admin)
+// 5a-3. Quota-Resilient Permanent Deletion for Legacy Firestore Photos & Videos
+const PENDING_DELETES_FILE = path.join(os.tmpdir(), 'cq-pending-deletes.json');
+const pendingFirestoreDeletes = new Map(); // subId -> { subId, mediaType, hdCount, sdCount, challengeId }
+
+function loadPendingDeletes() {
+  try {
+    if (fs.existsSync(PENDING_DELETES_FILE)) {
+      const items = JSON.parse(fs.readFileSync(PENDING_DELETES_FILE, 'utf8'));
+      if (Array.isArray(items)) {
+        for (const it of items) {
+          if (it?.subId) pendingFirestoreDeletes.set(it.subId, it);
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt temp cache
+  }
+}
+
+function savePendingDeletes() {
+  try {
+    fs.writeFileSync(PENDING_DELETES_FILE, JSON.stringify(Array.from(pendingFirestoreDeletes.values())));
+  } catch {
+    // ignore temp disk write errors
+  }
+}
+
+loadPendingDeletes();
+
+async function flushPendingFirestoreDeletes() {
+  if (pendingFirestoreDeletes.size === 0) return;
+  for (const [subId, item] of Array.from(pendingFirestoreDeletes.entries())) {
+    try {
+      await withTimeout(db.collection('submissions').doc(subId).delete(), 5000, 'Background Firestore purge');
+      videoMetaCache.delete(subId);
+      if (item.mediaType === 'video') {
+        if (item.hdCount > 0) void deleteChunkDocs('videoChunks', subId, item.hdCount).catch(() => {});
+        if (item.sdCount > 0) void deleteChunkDocs('videoChunks', `${subId}_sd`, item.sdCount).catch(() => {});
+      }
+      pendingFirestoreDeletes.delete(subId);
+      savePendingDeletes();
+      console.log(`Purged queued Firestore submission ${subId}`);
+    } catch {
+      // Firestore daily quota still busy — will retry on next interval
+      break;
+    }
+  }
+}
+
+setInterval(() => {
+  void flushPendingFirestoreDeletes();
+}, 60_000).unref();
+
+app.get('/api/submissions/deleted-ids', (_req, res) => {
+  return res.json({ ids: Array.from(pendingFirestoreDeletes.keys()) });
+});
+
 app.delete('/api/submissions/:id', requireAuth, async (req, res) => {
   try {
     const uid = req.user.uid;
@@ -713,36 +769,59 @@ app.delete('/api/submissions/:id', requireAuth, async (req, res) => {
     const subRef = db.collection('submissions').doc(subId);
     const snap = await withTimeout(subRef.get(), 6000, 'Read submission');
     if (!snap.exists) {
-      return res.json({ ok: true, deleted: true });
+      pendingFirestoreDeletes.delete(subId);
+      savePendingDeletes();
+      return res.json({ ok: true, deleted: true, id: subId });
     }
     const sub = snap.data();
     if (sub.authorId !== uid && !isAdmin) {
       return res.status(403).json({ error: 'You can only delete your own posts.' });
     }
 
-    await withTimeout(subRef.delete(), 6000, 'Delete submission');
-    videoMetaCache.delete(subId);
+    const hdCount = Number(sub.videoChunkCount) || 0;
+    const sdCount = Number(sub.videoSdChunkCount) || 0;
 
-    // Clean up any legacy Firestore video chunks & hot LRU cache entries
+    // Immediately evict from memory caches
+    videoMetaCache.delete(subId);
     if (sub.mediaType === 'video') {
-      const hdCount = Number(sub.videoChunkCount) || 0;
-      const sdCount = Number(sub.videoSdChunkCount) || 0;
       for (let i = 0; i < hdCount; i++) chunkLruCache.delete(`${subId}_${i}`);
       for (let i = 0; i < sdCount; i++) chunkLruCache.delete(`${subId}_sd_${i}`);
-      if (hdCount > 0) void deleteChunkDocs('videoChunks', subId, hdCount).catch(() => {});
-      if (sdCount > 0) void deleteChunkDocs('videoChunks', `${subId}_sd`, sdCount).catch(() => {});
     }
 
-    // Best-effort counter decrement (never blocks deletion)
-    if (sub.challengeId) {
-      void withTimeout(
-        db.collection('challenges').doc(sub.challengeId).update({ entriesCount: FieldValue.increment(-1) }),
-        4000,
-        'Decrement challenge count'
-      ).catch(() => {});
-    }
+    try {
+      await withTimeout(subRef.delete(), 4500, 'Delete submission');
+      pendingFirestoreDeletes.delete(subId);
+      savePendingDeletes();
 
-    return res.json({ ok: true, deleted: true, id: subId });
+      if (sub.mediaType === 'video') {
+        if (hdCount > 0) void deleteChunkDocs('videoChunks', subId, hdCount).catch(() => {});
+        if (sdCount > 0) void deleteChunkDocs('videoChunks', `${subId}_sd`, sdCount).catch(() => {});
+      }
+
+      if (sub.challengeId) {
+        void withTimeout(
+          db.collection('challenges').doc(sub.challengeId).update({ entriesCount: FieldValue.increment(-1) }),
+          4000,
+          'Decrement challenge count'
+        ).catch(() => {});
+      }
+
+      return res.json({ ok: true, deleted: true, id: subId, queuedFirestorePurge: false });
+    } catch (delErr) {
+      // Firestore free daily write/delete quota is temporarily exhausted:
+      // Author/admin ownership is already verified above, so remove immediately across all clients
+      // and retry the permanent Firestore document purge automatically in the background!
+      console.warn(`Firestore delete deferred for ${subId} (queued for auto-purge):`, delErr.message || delErr);
+      pendingFirestoreDeletes.set(subId, {
+        subId,
+        mediaType: sub.mediaType || 'photo',
+        hdCount,
+        sdCount,
+        challengeId: sub.challengeId || '',
+      });
+      savePendingDeletes();
+      return res.json({ ok: true, deleted: true, id: subId, queuedFirestorePurge: true });
+    }
   } catch (err) {
     console.error('Delete submission error:', err);
     const formatted = formatFirestoreError(err, 'Could not permanently delete post.');

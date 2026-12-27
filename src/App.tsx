@@ -50,6 +50,7 @@ import {
   toggleSupabaseFollow,
   toggleSupabaseVideoLike,
   updateSupabaseVideoCaption,
+  uploadPhotoAndInsertSupabase,
   upsertSupabaseProfile,
 } from './supabase';
 import {
@@ -147,6 +148,27 @@ export default function App() {
   const [authBanner, setAuthBanner] = useState<{ msg: string; url?: string } | null>(null);
   const [deferredInstall, setDeferredInstall] = useState<BeforeInstallPromptEvent | null>(null);
   const [showIosInstallTip, setShowIosInstallTip] = useState(false);
+  const [deletedLegacyIds, setDeletedLegacyIds] = useState<Set<string>>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('cq_deleted_legacy_ids') || '[]');
+      return new Set(Array.isArray(saved) ? saved.map(String) : []);
+    } catch {
+      return new Set();
+    }
+  });
+
+  const rememberDeletedLegacyId = useCallback((id: string) => {
+    setDeletedLegacyIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      try {
+        localStorage.setItem('cq_deleted_legacy_ids', JSON.stringify(Array.from(next)));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
 
   const notify = (msg: string, isError = false) => {
     setToast({ msg, isError });
@@ -156,16 +178,26 @@ export default function App() {
   };
 
   const refreshSupabaseFeed = useCallback(async () => {
-    const [videos, vidComments, sbProfiles, sbFollows] = await Promise.all([
+    const [videos, vidComments, sbProfiles, sbFollows, srvDeleted] = await Promise.all([
       fetchSupabaseVideoEntries().catch(() => null),
       fetchSupabaseVideoComments().catch(() => null),
       fetchSupabaseProfiles().catch(() => null),
       fetchSupabaseFollows().catch(() => null),
+      fetch('/api/submissions/deleted-ids')
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
     ]);
     if (videos) setSupabaseVideos(videos);
     if (vidComments) setSupabaseComments(vidComments);
     if (sbProfiles) setSupabaseProfiles(sbProfiles);
     if (sbFollows) setSupabaseFollows(sbFollows);
+    if (srvDeleted && Array.isArray(srvDeleted.ids) && srvDeleted.ids.length > 0) {
+      setDeletedLegacyIds((prev) => {
+        const next = new Set(prev);
+        for (const id of srvDeleted.ids) next.add(String(id));
+        return next;
+      });
+    }
     if (auth.currentUser) {
       const sbNotifs = await fetchMySupabaseNotifications().catch(() => null);
       if (sbNotifs) setSupabaseNotifications(sbNotifs);
@@ -1009,16 +1041,41 @@ export default function App() {
     teamId?: string;
   }) => {
     if (!(await ensureSignedIn())) return;
+    const user = auth.currentUser;
+    if (!user) return;
+    const challenge = challenges.find((c) => c.id === payload.challengeId) || challenges[0];
+    if (!challenge) {
+      notify('Please select an active challenge.', true);
+      return;
+    }
+
     try {
-      const res = await apiRequest<{ xpEarned: number; submission?: { id: string } }>('/api/submissions', {
-        method: 'POST',
-        body: payload,
+      const { actorName, actorHandle, actorAvatar } = getActorIdentity();
+      const created = await uploadPhotoAndInsertSupabase({
+        challengeId: challenge.id,
+        challengeTitle: challenge.title,
+        category: challenge.category,
+        authorId: user.uid,
+        authorName: actorName,
+        authorHandle: actorHandle,
+        authorAvatar: actorAvatar,
+        caption: payload.caption,
+        mediaDataUrl: payload.mediaDataUrl,
+        originalBytes: payload.originalBytes,
+        compressedBytes: payload.compressedBytes,
+        teamId: payload.teamId || '',
       });
-      notifyMentionedUsers(payload.caption, 'a photo drop', res.submission?.id || '');
-      notify(`Entry dropped to the Discovery Feed! +${res.xpEarned} XP`);
+      setSupabaseVideos((prev) => [created, ...prev.filter((v) => v.id !== created.id)]);
+      void apiRequest('/api/video-xp-credit', {
+        method: 'POST',
+        body: { challengeId: challenge.id, teamId: payload.teamId || '' },
+      }).catch(() => {});
+      notifyMentionedUsers(payload.caption, 'a photo drop', created.id);
+      notify(`Photo dropped to the Discovery Feed! +${Number(challenge.xpReward) || 100} XP`);
       setActiveTab('feed');
+      void refreshSupabaseFeed();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Upload failed.', true);
+      notify(err instanceof Error ? err.message : 'Photo upload failed.', true);
       throw err;
     }
   };
