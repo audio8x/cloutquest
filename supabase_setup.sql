@@ -852,3 +852,41 @@ GRANT SELECT, INSERT, UPDATE ON public.user_activity_pings TO anon, authenticate
 GRANT EXECUTE ON FUNCTION public.increment_campaign_metric(text, text) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.record_ad_event(text, text, text) TO anon, authenticated;
 
+-- 22. Clout City 3D Character Customization, Wardrobe Inventory, Saved Outfits & Voice Safety
+CREATE TABLE IF NOT EXISTS public.clout_city_profiles (
+  uid text PRIMARY KEY,
+  has_created_character boolean NOT NULL DEFAULT false,
+  avatar_config jsonb NOT NULL DEFAULT '{}'::jsonb,
+  owned_items text[] NOT NULL DEFAULT ARRAY[]::text[],
+  saved_outfits jsonb NOT NULL DEFAULT '[]'::jsonb,
+  clout_coins integer NOT NULL DEFAULT 500 CHECK (clout_coins >= 0),
+  voice_opt_in boolean NOT NULL DEFAULT false,
+  age_confirmed boolean NOT NULL DEFAULT false,
+  blocked_uids text[] NOT NULL DEFAULT ARRAY[]::text[],
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.clout_city_profiles ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "clout_city_profiles_read_own" ON public.clout_city_profiles;
+CREATE POLICY "clout_city_profiles_read_own"
+  ON public.clout_city_profiles FOR SELECT
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND (uid = public.cq_uid() OR public.cq_is_owner()));
+
+DROP POLICY IF EXISTS "clout_city_profiles_insert_own" ON public.clout_city_profiles;
+CREATE POLICY "clout_city_profiles_insert_own"
+  ON public.clout_city_profiles FOR INSERT
+  TO anon, authenticated
+  WITH CHECK (public.cq_is_firebase_user() AND uid = public.cq_uid());
+
+DROP POLICY IF EXISTS "clout_city_profiles_update_own" ON public.clout_city_profiles;
+CREATE POLICY "clout_city_profiles_update_own"
+  ON public.clout_city_profiles FOR UPDATE
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND uid = public.cq_uid())
+  WITH CHECK (public.cq_is_firebase_user() AND uid = public.cq_uid());
+
+GRANT SELECT, INSERT, UPDATE ON public.clout_city_profiles TO anon, authenticated;
+
+

@@ -325,6 +325,7 @@ export interface DirectMessage {
 
 export type ActiveTab =
   | 'feed'
+  | 'clout_city'
   | 'challenges'
   | 'battles'
   | 'teams'

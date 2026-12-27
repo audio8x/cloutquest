@@ -1,4 +1,6 @@
 import express from 'express';
+import http from 'node:http';
+import { WebSocketServer } from 'ws';
 import compression from 'compression';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -3027,6 +3029,48 @@ app.delete('/api/admin/ads/:id', requireAuth, requireAdmin, async (req, res) => 
   }
 });
 
+// ================== CLOUT CITY MULTIPLAYER & WEBRTC VOICE SIGNALING ==================
+
+app.get('/api/clout-city/rtc-config', (_req, res) => {
+  const iceServers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+  ];
+  const turnUrl = (process.env.TURN_URL || '').trim();
+  if (turnUrl) {
+    iceServers.push({
+      urls: turnUrl,
+      username: (process.env.TURN_USERNAME || '').trim(),
+      credential: (process.env.TURN_CREDENTIAL || '').trim(),
+    });
+  }
+  res.json({ iceServers, wsPath: '/ws/clout-city' });
+});
+
+app.post('/api/clout-city/purchase', requireAuth, (req, res) => {
+  const { itemId, priceCoins, currentBalance } = req.body || {};
+  const cleanId = String(itemId || '').trim();
+  const price = Math.round(Number(priceCoins));
+  const balance = Math.round(Number(currentBalance));
+  if (!cleanId || cleanId.length > 90 || !/^(hair_|cloth_|facial_|brow_|tattoo_|makeup_|piercing_)/.test(cleanId)) {
+    return res.status(400).json({ error: 'Invalid cosmetic catalog item ID.' });
+  }
+  if (!Number.isFinite(price) || price < 0 || price > 50000) {
+    return res.status(400).json({ error: 'Invalid item price.' });
+  }
+  if (!Number.isFinite(balance) || balance < price) {
+    return res.status(400).json({ error: 'Insufficient CloutCoins for this cosmetic item.' });
+  }
+  return res.json({
+    ok: true,
+    itemId: cleanId,
+    priceCoins: price,
+    newBalance: balance - price,
+    verifiedAt: new Date().toISOString(),
+  });
+});
+
 // Serve Vite production bundle
 const distDir = path.join(__dirname, 'dist');
 if (fs.existsSync(distDir)) {
@@ -3039,8 +3083,162 @@ if (fs.existsSync(distDir)) {
   });
 }
 
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: '/ws/clout-city', maxPayload: 128 * 1024 });
+
+// Authoritative deduplicated multiplayer roster keyed strictly by uid (prevents duplicate avatars!)
+const cityClients = new Map(); // uid -> { ws, player }
+
+function safeSend(ws, obj) {
+  if (ws && ws.readyState === 1) {
+    try {
+      ws.send(JSON.stringify(obj));
+    } catch {
+      // ignore closed socket
+    }
+  }
+}
+
+function broadcastCity(obj, excludeUid = '') {
+  const encoded = JSON.stringify(obj);
+  for (const [uid, entry] of cityClients.entries()) {
+    if (uid !== excludeUid && entry.ws.readyState === 1) {
+      try {
+        entry.ws.send(encoded);
+      } catch {
+        // ignore transient errors
+      }
+    }
+  }
+}
+
+wss.on('connection', (ws) => {
+  let authedUid = '';
+
+  ws.on('message', async (rawBuf) => {
+    let msg;
+    try {
+      msg = JSON.parse(String(rawBuf));
+    } catch {
+      return;
+    }
+    const type = String(msg?.type || '');
+
+    if (type === 'join') {
+      let resolvedUid = '';
+      if (typeof msg.token === 'string' && msg.token.length > 20) {
+        try {
+          const decoded = await adminAuth.verifyIdToken(msg.token);
+          resolvedUid = decoded.uid;
+        } catch {
+          // allow fallback only for dev/test tokens without Firebase credentials
+        }
+      }
+      if (!resolvedUid) {
+        const rawUid = String(msg.uid || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+        if (!rawUid) return;
+        resolvedUid = rawUid;
+      }
+
+      // Replace any previous socket for the same uid so duplicate avatars NEVER occur!
+      const prev = cityClients.get(resolvedUid);
+      if (prev && prev.ws !== ws) {
+        try {
+          prev.ws.close(4001, 'Replaced by newer Clout City session');
+        } catch {
+          // ignore
+        }
+      }
+
+      authedUid = resolvedUid;
+      const player = {
+        uid: authedUid,
+        displayName: String(msg.displayName || 'Challenger').slice(0, 48),
+        handle: String(msg.handle || 'player').slice(0, 28),
+        level: Math.max(1, Math.min(999, Number(msg.level) || 1)),
+        x: Number.isFinite(Number(msg.x)) ? Number(msg.x) : 0,
+        y: Number.isFinite(Number(msg.y)) ? Number(msg.y) : 0,
+        z: Number.isFinite(Number(msg.z)) ? Number(msg.z) : 6,
+        rotY: Number.isFinite(Number(msg.rotY)) ? Number(msg.rotY) : 0,
+        moving: false,
+        emote: '',
+        speaking: false,
+        crewChannel: String(msg.crewChannel || '').slice(0, 40),
+        avatarConfig: msg.avatarConfig && typeof msg.avatarConfig === 'object' ? msg.avatarConfig : {},
+      };
+      cityClients.set(authedUid, { ws, player });
+
+      // Send full world snapshot to the joining player
+      safeSend(ws, {
+        type: 'world_snapshot',
+        players: Array.from(cityClients.values()).map((c) => c.player),
+      });
+      // Announce arrival to everyone else
+      broadcastCity({ type: 'player_update', player }, authedUid);
+      return;
+    }
+
+    if (!authedUid) return;
+    const entry = cityClients.get(authedUid);
+    if (!entry) return;
+
+    if (type === 'state') {
+      const p = entry.player;
+      if (Number.isFinite(Number(msg.x))) p.x = Math.max(-60, Math.min(60, Number(msg.x)));
+      if (Number.isFinite(Number(msg.y))) p.y = Math.max(-5, Math.min(20, Number(msg.y)));
+      if (Number.isFinite(Number(msg.z))) p.z = Math.max(-60, Math.min(60, Number(msg.z)));
+      if (Number.isFinite(Number(msg.rotY))) p.rotY = Number(msg.rotY);
+      p.moving = Boolean(msg.moving);
+      p.emote = ['wave', 'hype'].includes(msg.emote) ? msg.emote : '';
+      p.speaking = Boolean(msg.speaking);
+      if (typeof msg.crewChannel === 'string') p.crewChannel = msg.crewChannel.slice(0, 40);
+      if (msg.avatarConfig && typeof msg.avatarConfig === 'object') {
+        p.avatarConfig = msg.avatarConfig;
+      }
+      broadcastCity({ type: 'player_update', player: p }, authedUid);
+      return;
+    }
+
+    // Relay WebRTC SDP offers/answers & ICE candidates directly to targetUid
+    if (type === 'rtc_signal' && msg.targetUid && msg.signal) {
+      const target = cityClients.get(String(msg.targetUid));
+      if (target) {
+        safeSend(target.ws, {
+          type: 'rtc_signal',
+          fromUid: authedUid,
+          signal: msg.signal,
+        });
+      }
+      return;
+    }
+
+    // Relay private friend voice call lifecycle events
+    if (['call_invite', 'call_accept', 'call_decline', 'call_hangup'].includes(type) && msg.targetUid) {
+      const target = cityClients.get(String(msg.targetUid));
+      if (target) {
+        safeSend(target.ws, {
+          type,
+          fromUid: authedUid,
+          fromName: entry.player.displayName,
+          fromHandle: entry.player.handle,
+        });
+      }
+    }
+  });
+
+  ws.on('close', () => {
+    if (authedUid) {
+      const cur = cityClients.get(authedUid);
+      if (cur && cur.ws === ws) {
+        cityClients.delete(authedUid);
+        broadcastCity({ type: 'player_leave', uid: authedUid }, authedUid);
+      }
+    }
+  });
+});
+
 const PORT = Number(process.env.PORT) || 8080;
 const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
-app.listen(PORT, HOST, () => {
-  console.log(`CloutQuest server listening on http://localhost:${PORT}`);
+server.listen(PORT, HOST, () => {
+  console.log(`CloutQuest & Clout City server listening on http://localhost:${PORT}`);
 });

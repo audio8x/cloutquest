@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { collection, doc, onSnapshot, query, where } from 'firebase/firestore';
 import {
   Flame,
   Compass,
+  Globe,
   Trophy,
   Swords,
   Users,
@@ -90,6 +91,10 @@ import { RewardedCosmeticsModal } from './components/RewardedCosmeticsModal';
 import { SubmitEntryModal } from './components/SubmitEntryModal';
 import { DeleteConfirmModal, EditCaptionModal } from './components/PostMenuModals';
 import { CreatorProfileModal, FollowListModal, UserSearchModal } from './components/SocialModals';
+
+const CloutCityWorld = lazy(() =>
+  import('./cloutcity/CloutCityWorld').then((m) => ({ default: m.CloutCityWorld }))
+);
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -1461,6 +1466,13 @@ export default function App() {
           <button className={`cq-nav-btn ${activeTab === 'feed' ? 'active' : ''}`} onClick={() => setActiveTab('feed')}>
             <Compass size={18} /> Discovery Feed
           </button>
+          <button
+            id="sidebar-clout-city-btn"
+            className={`cq-nav-btn ${activeTab === 'clout_city' ? 'active' : ''}`}
+            onClick={() => setActiveTab('clout_city')}
+          >
+            <Globe size={18} color="#00e5ff" /> Clout City 3D
+          </button>
           <button className={`cq-nav-btn ${activeTab === 'challenges' ? 'active' : ''}`} onClick={() => setActiveTab('challenges')}>
             <Flame size={18} /> Challenges ({challenges.length})
           </button>
@@ -1529,6 +1541,17 @@ export default function App() {
           </div>
 
           <div className="cq-topbar-actions">
+            <button
+              id="topbar-clout-city-btn"
+              className={activeTab === 'clout_city' ? 'btn-glow' : 'btn-ghost'}
+              style={{ padding: '7px 11px', fontSize: '0.78rem' }}
+              aria-label="Enter Clout City 3D"
+              title="Enter Clout City 3D"
+              onClick={() => setActiveTab('clout_city')}
+            >
+              <Globe size={15} color={activeTab === 'clout_city' ? '#fff' : '#00e5ff'} /> City
+            </button>
+
             <button
               id="topbar-search-btn"
               className="btn-ghost"
@@ -1682,6 +1705,33 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'clout_city' && (
+            <Suspense
+              fallback={
+                <div className="cq-card" style={{ padding: 36, textAlign: 'center', color: 'var(--text-secondary)' }}>
+                  Loading Clout City 3D World &amp; Character Engine...
+                </div>
+              }
+            >
+              <CloutCityWorld
+                currentUserId={firebaseUser?.uid}
+                currentProfile={profile}
+                myTeams={myTeams}
+                onSignIn={ensureSignedIn}
+                onNotify={notify}
+                onReportVoiceUser={(targetUid, targetName) => {
+                  setReportTarget({
+                    targetType: 'comment',
+                    targetId: `voice_${targetUid}`,
+                    targetAuthorId: targetUid,
+                  });
+                  setReportReason('Harassment or hate speech');
+                  setReportDetails(`Clout City voice chat report regarding ${targetName}`);
+                }}
+              />
+            </Suspense>
+          )}
+
           {activeTab === 'challenges' && (
             <ChallengesView
               challenges={challenges}
@@ -1792,14 +1842,14 @@ export default function App() {
         <button className={`cq-mobile-tab ${activeTab === 'feed' ? 'active' : ''}`} onClick={() => setActiveTab('feed')}>
           <Compass size={20} /> Feed
         </button>
+        <button className={`cq-mobile-tab ${activeTab === 'clout_city' ? 'active' : ''}`} onClick={() => setActiveTab('clout_city')}>
+          <Globe size={20} /> City
+        </button>
         <button className={`cq-mobile-tab ${activeTab === 'challenges' ? 'active' : ''}`} onClick={() => setActiveTab('challenges')}>
           <Flame size={20} /> Quests
         </button>
         <button className={`cq-mobile-tab ${activeTab === 'battles' ? 'active' : ''}`} onClick={() => setActiveTab('battles')}>
           <Swords size={20} /> Battles
-        </button>
-        <button className={`cq-mobile-tab ${activeTab === 'teams' ? 'active' : ''}`} onClick={() => setActiveTab('teams')}>
-          <Users size={20} /> Squads
         </button>
         <button className={`cq-mobile-tab ${activeTab === 'leaderboard' ? 'active' : ''}`} onClick={() => setActiveTab('leaderboard')}>
           <Trophy size={20} /> Ranks
