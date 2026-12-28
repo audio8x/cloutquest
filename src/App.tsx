@@ -24,6 +24,7 @@ import {
   MessageSquare,
   AtSign,
   UserPlus,
+  Disc3,
 } from 'lucide-react';
 import {
   auth,
@@ -91,9 +92,14 @@ import { RewardedCosmeticsModal } from './components/RewardedCosmeticsModal';
 import { SubmitEntryModal } from './components/SubmitEntryModal';
 import { DeleteConfirmModal, EditCaptionModal } from './components/PostMenuModals';
 import { CreatorProfileModal, FollowListModal, UserSearchModal } from './components/SocialModals';
+import type { CloutRecordsTab } from './cloutrecords/CloutRecordsHub';
 
 const CloutCityWorld = lazy(() =>
   import('./cloutcity/CloutCityWorld').then((m) => ({ default: m.CloutCityWorld }))
+);
+
+const CloutRecordsHub = lazy(() =>
+  import('./cloutrecords/CloutRecordsHub').then((m) => ({ default: m.CloutRecordsHub }))
 );
 
 interface BeforeInstallPromptEvent extends Event {
@@ -111,6 +117,8 @@ const REPORT_REASONS = [
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('feed');
+  const [recordsInitialTab, setRecordsInitialTab] = useState<CloutRecordsTab>('creator');
+  const [recordsInitialSocialTab, setRecordsInitialSocialTab] = useState<'charts' | 'competitions' | 'collabs' | 'concerts'>('charts');
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [account, setAccount] = useState<UserAccount | null>(null);
   const [profile, setProfile] = useState<PublicProfile | null>(null);
@@ -1473,6 +1481,16 @@ export default function App() {
           >
             <Globe size={18} color="#00e5ff" /> Clout City 3D
           </button>
+          <button
+            id="sidebar-clout-records-btn"
+            className={`cq-nav-btn ${activeTab === 'clout_records' ? 'active' : ''}`}
+            onClick={() => {
+              setRecordsInitialTab('creator');
+              setActiveTab('clout_records');
+            }}
+          >
+            <Disc3 size={18} color="#f5c542" /> Clout Records Studio
+          </button>
           <button className={`cq-nav-btn ${activeTab === 'challenges' ? 'active' : ''}`} onClick={() => setActiveTab('challenges')}>
             <Flame size={18} /> Challenges ({challenges.length})
           </button>
@@ -1536,7 +1554,7 @@ export default function App() {
               </span>
             </div>
             <span className="cq-pill muted" style={{ fontSize: '0.7rem' }}>
-              100% Free &amp; Ad-Free Arena
+              Clout City + Clout Records Studio
             </span>
           </div>
 
@@ -1550,6 +1568,20 @@ export default function App() {
               onClick={() => setActiveTab('clout_city')}
             >
               <Globe size={15} color={activeTab === 'clout_city' ? '#fff' : '#00e5ff'} /> City
+            </button>
+
+            <button
+              id="topbar-clout-records-btn"
+              className={activeTab === 'clout_records' ? 'btn-gold' : 'btn-ghost'}
+              style={{ padding: '7px 11px', fontSize: '0.78rem' }}
+              aria-label="Open Clout Records Studio"
+              title="Open Clout Records Studio"
+              onClick={() => {
+                setRecordsInitialTab('creator');
+                setActiveTab('clout_records');
+              }}
+            >
+              <Disc3 size={15} color={activeTab === 'clout_records' ? '#090910' : '#f5c542'} /> Records
             </button>
 
             <button
@@ -1719,6 +1751,20 @@ export default function App() {
                 myTeams={myTeams}
                 onSignIn={ensureSignedIn}
                 onNotify={notify}
+                onOpenCloutRecords={(section) => {
+                  if (section === 'daw') {
+                    setRecordsInitialTab('daw');
+                  } else if (section === 'charts') {
+                    setRecordsInitialTab('social');
+                    setRecordsInitialSocialTab('charts');
+                  } else if (section === 'concerts') {
+                    setRecordsInitialTab('social');
+                    setRecordsInitialSocialTab('concerts');
+                  } else {
+                    setRecordsInitialTab('creator');
+                  }
+                  setActiveTab('clout_records');
+                }}
                 onReportVoiceUser={(targetUid, targetName) => {
                   setReportTarget({
                     targetType: 'comment',
@@ -1728,6 +1774,29 @@ export default function App() {
                   setReportReason('Harassment or hate speech');
                   setReportDetails(`Clout City voice chat report regarding ${targetName}`);
                 }}
+              />
+            </Suspense>
+          )}
+
+          {activeTab === 'clout_records' && (
+            <Suspense
+              fallback={
+                <div className="cq-card" style={{ padding: 36, textAlign: 'center', color: 'var(--text-secondary)' }}>
+                  Loading Clout Records AI Recording Studio &amp; AudioWorklet Engine...
+                </div>
+              }
+            >
+              <CloutRecordsHub
+                initialTab={recordsInitialTab}
+                initialSocialSubTab={recordsInitialSocialTab}
+                currentUserId={firebaseUser?.uid}
+                currentProfile={profile}
+                followingIds={followingIds}
+                onFollowArtist={handleFollow}
+                onSelectProfile={handleOpenProfile}
+                onEnterCityStudio3D={() => setActiveTab('clout_city')}
+                onSignIn={ensureSignedIn}
+                onNotify={notify}
               />
             </Suspense>
           )}
@@ -1844,6 +1913,15 @@ export default function App() {
         </button>
         <button className={`cq-mobile-tab ${activeTab === 'clout_city' ? 'active' : ''}`} onClick={() => setActiveTab('clout_city')}>
           <Globe size={20} /> City
+        </button>
+        <button
+          className={`cq-mobile-tab ${activeTab === 'clout_records' ? 'active' : ''}`}
+          onClick={() => {
+            setRecordsInitialTab('creator');
+            setActiveTab('clout_records');
+          }}
+        >
+          <Disc3 size={20} color="#f5c542" /> Records
         </button>
         <button className={`cq-mobile-tab ${activeTab === 'challenges' ? 'active' : ''}`} onClick={() => setActiveTab('challenges')}>
           <Flame size={20} /> Quests

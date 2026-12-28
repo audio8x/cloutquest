@@ -592,4 +592,18 @@ export const CLOUT_CITY_BUILDINGS: CityBuildingDef[] = [
     accentHex: '#a855f7',
     icon: 'home',
   },
+  {
+    id: 'clout_records',
+    name: 'Clout Records AI Studio',
+    subtitle: 'Walk-In Booths, Mixing Console, Listening Room & Live Stage',
+    x: 0,
+    z: -31,
+    width: 17,
+    depth: 11,
+    height: 14,
+    doorX: 0,
+    doorZ: -25.2,
+    accentHex: '#f5c542',
+    icon: 'disc',
+  },
 ];

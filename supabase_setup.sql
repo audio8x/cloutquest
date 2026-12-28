@@ -889,4 +889,74 @@ CREATE POLICY "clout_city_profiles_update_own"
 
 GRANT SELECT, INSERT, UPDATE ON public.clout_city_profiles TO anon, authenticated;
 
+-- 23. Clout Records AI Recording Studio (Songs, Voice Profiles, Albums, Charts & Credits)
+CREATE TABLE IF NOT EXISTS public.clout_records_songs (
+  id text PRIMARY KEY,
+  owner_uid text NOT NULL,
+  owner_name text NOT NULL DEFAULT 'Clout Artist',
+  owner_handle text NOT NULL DEFAULT 'artist',
+  title text NOT NULL,
+  lyrics text NOT NULL,
+  genre text NOT NULL,
+  mood text NOT NULL DEFAULT 'Hype & Triumphant',
+  bpm integer NOT NULL DEFAULT 138,
+  musical_key text NOT NULL DEFAULT 'C',
+  musical_scale text NOT NULL DEFAULT 'minor',
+  vocal_style text NOT NULL DEFAULT 'Melodic Flow',
+  preset_id text NOT NULL DEFAULT 'melodic_rap',
+  fx_settings jsonb NOT NULL DEFAULT '{}'::jsonb,
+  vocal_analysis jsonb NOT NULL DEFAULT '{}'::jsonb,
+  versions jsonb NOT NULL DEFAULT '[]'::jsonb,
+  published_version_index integer,
+  visibility text NOT NULL DEFAULT 'private' CHECK (visibility IN ('private', 'published')),
+  promoted boolean NOT NULL DEFAULT false,
+  plays_count integer NOT NULL DEFAULT 0,
+  likes_count integer NOT NULL DEFAULT 0,
+  comments_count integer NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.clout_records_songs ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "clout_records_songs_read" ON public.clout_records_songs;
+CREATE POLICY "clout_records_songs_read"
+  ON public.clout_records_songs FOR SELECT
+  TO anon, authenticated
+  USING (visibility = 'published' OR (public.cq_is_firebase_user() AND owner_uid = public.cq_uid()));
+
+DROP POLICY IF EXISTS "clout_records_songs_write_own" ON public.clout_records_songs;
+CREATE POLICY "clout_records_songs_write_own"
+  ON public.clout_records_songs FOR ALL
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND owner_uid = public.cq_uid())
+  WITH CHECK (public.cq_is_firebase_user() AND owner_uid = public.cq_uid());
+
+CREATE TABLE IF NOT EXISTS public.clout_records_voice_profiles (
+  uid text PRIMARY KEY,
+  display_name text NOT NULL,
+  consent_granted boolean NOT NULL DEFAULT false,
+  consent_timestamp timestamptz NOT NULL DEFAULT now(),
+  consent_statement text NOT NULL DEFAULT '',
+  provider text NOT NULL DEFAULT 'authorized_dsp',
+  provider_voice_id text,
+  sample_duration_sec numeric NOT NULL DEFAULT 0,
+  status text NOT NULL DEFAULT 'active',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.clout_records_voice_profiles ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "clout_records_voice_own" ON public.clout_records_voice_profiles;
+CREATE POLICY "clout_records_voice_own"
+  ON public.clout_records_voice_profiles FOR ALL
+  TO anon, authenticated
+  USING (public.cq_is_firebase_user() AND uid = public.cq_uid())
+  WITH CHECK (public.cq_is_firebase_user() AND uid = public.cq_uid());
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.clout_records_songs TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.clout_records_voice_profiles TO anon, authenticated;
+
+
 

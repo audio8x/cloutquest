@@ -20,6 +20,7 @@ import {
   Hand,
   Zap,
   ShoppingBag,
+  Disc3,
 } from 'lucide-react';
 import { PublicProfile, Team } from '../types';
 import { apiRequest } from '../utils/api';
@@ -38,6 +39,7 @@ import { CloutCityRealtimeEngine, IncomingCallPayload } from './voiceEngine';
 import { loadCloutCityProfile, saveCloutCityProfile } from './storage';
 import { CharacterCreatorStudio } from './CharacterCreatorStudio';
 import { StoreAndWardrobeModal } from './StoreAndWardrobeModal';
+import { CloutRecordsInterior3D, StudioStationTarget } from './CloutRecordsInterior3D';
 
 interface CloutCityWorldProps {
   currentUserId?: string;
@@ -46,6 +48,7 @@ interface CloutCityWorldProps {
   onSignIn: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
   onReportVoiceUser: (targetUid: string, targetName: string) => void;
+  onOpenCloutRecords?: (section: StudioStationTarget) => void;
 }
 
 interface RemoteRigEntry {
@@ -97,10 +100,12 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
   onSignIn,
   onNotify,
   onReportVoiceUser,
+  onOpenCloutRecords,
 }) => {
   const [cityProfile, setCityProfile] = useState<CloutCityPlayerProfile | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(true);
   const [showStudio, setShowStudio] = useState(false);
+  const [insideCloutRecords, setInsideCloutRecords] = useState(false);
   const [activeBuilding, setActiveBuilding] = useState<CityBuildingDef | null>(null);
   const [nearbyBuilding, setNearbyBuilding] = useState<CityBuildingDef | null>(null);
   const [showCityMap, setShowCityMap] = useState(false);
@@ -216,7 +221,7 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
   // Build & run the 3D Clout City World scene
   useEffect(() => {
     const container = canvasMountRef.current;
-    if (!container || !cityProfile) return;
+    if (!container || !cityProfile || insideCloutRecords) return;
 
     const width = container.clientWidth || 800;
     const height = container.clientHeight || 540;
@@ -518,7 +523,7 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
       remoteRigsRef.current.clear();
       renderer.dispose();
     };
-  }, [Boolean(cityProfile)]);
+  }, [Boolean(cityProfile), insideCloutRecords]);
 
   // Hot-swap local 3D avatar mesh whenever customization/outfit changes (loads ONLY equipped items!)
   useEffect(() => {
@@ -621,8 +626,12 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
         setPttHeld(true);
         engineRef.current?.setPushToTalkPressed(true);
       }
-      if (e.code === 'KeyE' && nearbyBuilding && !activeBuilding && !showStudio) {
-        setActiveBuilding(nearbyBuilding);
+      if (e.code === 'KeyE' && nearbyBuilding && !activeBuilding && !showStudio && !insideCloutRecords) {
+        if (nearbyBuilding.id === 'clout_records') {
+          setInsideCloutRecords(true);
+        } else {
+          setActiveBuilding(nearbyBuilding);
+        }
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -638,7 +647,7 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [voiceMode, nearbyBuilding, activeBuilding, showStudio]);
+  }, [voiceMode, nearbyBuilding, activeBuilding, showStudio, insideCloutRecords]);
 
   // ================== ACTIONS: PURCHASES, OUTFITS, VOICE SAFETY ==================
 
@@ -774,7 +783,11 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
     playerPosRef.current.z = b.doorZ;
     setShowCityMap(false);
     setNearbyBuilding(b);
-    setActiveBuilding(b);
+    if (b.id === 'clout_records') {
+      setInsideCloutRecords(true);
+    } else {
+      setActiveBuilding(b);
+    }
   };
 
   if (!currentUserId) {
@@ -784,7 +797,7 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
         <h1 className="cq-h1" style={{ fontSize: '1.55rem' }}>Welcome to Clout City 3D</h1>
         <p style={{ color: 'var(--text-secondary)', maxWidth: 480 }}>
           Sign in with Google to create your realistic 3D character ({CATALOG_STATS.totalHairVariations} hairstyles,{' '}
-          {CATALOG_STATS.totalClothingVariations.toLocaleString()} clothing &amp; accessory items), explore 8 walk-in stores + your personal apartment wardrobe, and talk with nearby players using real-time 3D spatial voice chat.
+          {CATALOG_STATS.totalClothingVariations.toLocaleString()} clothing &amp; accessory items), explore 8 walk-in stores, record music inside <strong>Clout Records AI Studio</strong>, and talk with nearby players using real-time 3D spatial voice chat.
         </p>
         <button className="btn-glow" onClick={onSignIn}>
           <LogIn size={16} /> Sign in with Google to Enter Clout City
@@ -798,6 +811,22 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
       <section className="cq-card" style={{ padding: 32, textAlign: 'center', color: 'var(--text-secondary)' }}>
         Loading your Clout City character &amp; wardrobe...
       </section>
+    );
+  }
+
+  if (insideCloutRecords) {
+    return (
+      <CloutRecordsInterior3D
+        avatarConfig={cityProfile.avatarConfig}
+        displayName={currentProfile?.displayName || 'You'}
+        level={currentProfile?.level || 1}
+        onExitToCity={() => setInsideCloutRecords(false)}
+        onOpenStudioInterface={(section) => {
+          if (onOpenCloutRecords) {
+            onOpenCloutRecords(section);
+          }
+        }}
+      />
     );
   }
 
@@ -838,6 +867,15 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
         </div>
 
         <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            id="city-enter-clout-records-btn"
+            className="btn-gold"
+            style={{ padding: '6px 11px', fontSize: '0.76rem' }}
+            onClick={() => setInsideCloutRecords(true)}
+          >
+            <Disc3 size={14} /> Clout Records
+          </button>
           <button type="button" className="btn-ghost" style={{ padding: '6px 10px', fontSize: '0.76rem' }} onClick={() => setShowCityMap((v) => !v)}>
             <MapPin size={14} color="#00e5ff" /> Stores &amp; Map
           </button>
@@ -960,9 +998,15 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
               type="button"
               className="btn-gold"
               style={{ boxShadow: '0 0 28px rgba(245, 197, 66, 0.55)', padding: '10px 18px' }}
-              onClick={() => setActiveBuilding(nearbyBuilding)}
+              onClick={() => {
+                if (nearbyBuilding.id === 'clout_records') {
+                  setInsideCloutRecords(true);
+                } else {
+                  setActiveBuilding(nearbyBuilding);
+                }
+              }}
             >
-              <ShoppingBag size={16} /> Enter {nearbyBuilding.name} (E)
+              {nearbyBuilding.id === 'clout_records' ? <Disc3 size={16} /> : <ShoppingBag size={16} />} Enter {nearbyBuilding.name} (E)
             </button>
           </div>
         )}
@@ -1133,7 +1177,7 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
         <div className="cq-card" style={{ marginTop: 12 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
             <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.1rem' }}>
-              Clout City Interactive Locations (8 Businesses + Your Apartment)
+              Clout City Interactive Locations (Clout Records Studio, 8 Stores &amp; Apartment)
             </h2>
             <button type="button" className="btn-ghost" style={{ padding: '4px 9px', fontSize: '0.75rem' }} onClick={() => setShowCityMap(false)}>
               Close

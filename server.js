@@ -12,6 +12,7 @@ import ffmpegPath from 'ffmpeg-static';
 import { initializeApp, getApps } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore, FieldValue } from 'firebase-admin/firestore';
+import { registerCloutRecordsRoutes } from './server/cloutRecordsRoutes.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -197,7 +198,13 @@ const app = express();
 app.use(
   compression({
     filter: (req, res) => {
-      if (req.path.startsWith('/api/media/') || req.path.startsWith('/api/uploads/video/')) return false;
+      if (
+        req.path.startsWith('/api/media/') ||
+        req.path.startsWith('/api/uploads/video/') ||
+        req.path.startsWith('/api/records/audio/')
+      ) {
+        return false;
+      }
       return compression.filter(req, res);
     },
   })
@@ -3069,6 +3076,14 @@ app.post('/api/clout-city/purchase', requireAuth, (req, res) => {
     newBalance: balance - price,
     verifiedAt: new Date().toISOString(),
   });
+});
+
+// ================== CLOUT RECORDS AI RECORDING STUDIO API ==================
+registerCloutRecordsRoutes(app, {
+  requireAuth,
+  db,
+  createNotification,
+  grantXpAndBadges,
 });
 
 // Serve Vite production bundle

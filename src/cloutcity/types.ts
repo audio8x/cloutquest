@@ -108,7 +108,8 @@ export type StoreId =
   | 'jewelry_store'
   | 'tattoo_shop'
   | 'beauty_salon'
-  | 'apartment';
+  | 'apartment'
+  | 'clout_records';
 
 export interface HairCatalogItem {
   id: string;

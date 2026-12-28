@@ -809,11 +809,37 @@ a {
     grid-template-columns: 1fr;
   }
   .cq-topbar {
-    padding: 12px 14px;
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .cq-topbar-left .cq-pill {
+    display: none;
+  }
+  .cq-topbar-actions {
+    gap: 6px;
   }
   .cq-content {
     padding: 16px 14px 28px;
   }
+}
+
+@media (max-width: 680px) {
+  #topbar-clout-city-btn,
+  #topbar-clout-records-btn {
+    display: none;
+  }
+  .cq-mobile-logo span {
+    font-size: 0.92rem;
+  }
+}
+
+@keyframes cqSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.spin {
+  animation: cqSpin 1s linear infinite;
 }
 
 @media (max-width: 560px) {
