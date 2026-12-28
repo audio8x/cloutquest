@@ -75,6 +75,12 @@ export const StoreAndWardrobeModal: React.FC<StoreAndWardrobeModalProps> = ({
   onOpenFullStudio,
 }) => {
   const [previewCfg, setPreviewCfg] = useState<AvatarConfig>(avatarConfig);
+
+  // Sync live 3D try-on preview whenever owned avatarConfig updates after a purchase or equip!
+  React.useEffect(() => {
+    setPreviewCfg(avatarConfig);
+  }, [avatarConfig]);
+
   const [search, setSearch] = useState('');
   const [rarityFilter, setRarityFilter] = useState<'all' | ItemRarity>('all');
   const [wardrobeTab, setWardrobeTab] = useState<'outfits' | 'clothes' | 'hair' | 'accessories'>('outfits');
@@ -336,18 +342,9 @@ export const StoreAndWardrobeModal: React.FC<StoreAndWardrobeModalProps> = ({
         )}
 
         {/* Split Content: Live 360° Try-On Preview + Store / Wardrobe Shelf */}
-        <div
-          style={{
-            flex: 1,
-            minHeight: 0,
-            display: 'grid',
-            gridTemplateColumns: 'minmax(260px, 340px) minmax(0, 1fr)',
-            gap: 14,
-            overflow: 'hidden',
-          }}
-        >
-          {/* Left: Live Try-On 3D Stage */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minHeight: 300 }}>
+        <div className="cq-store-split">
+          {/* Left/Top: Live Try-On 3D Stage */}
+          <div className="cq-store-stage">
             <AvatarViewport3D
               config={previewCfg}
               height="100%"
@@ -621,7 +618,7 @@ export const StoreAndWardrobeModal: React.FC<StoreAndWardrobeModalProps> = ({
               {/* CLOTHING, LUXURY, SNEAKERS, JEWELRY STORES OR APARTMENT CLOTHES */}
               {(isClothingStore || (isApartment && (wardrobeTab === 'clothes' || wardrobeTab === 'accessories'))) && (
                 <>
-                  {/* Custom Color Swatch for Previewed Slot */}
+                  {/* Custom Color Swatch for Currently Equipped Slot */}
                   {slotFilter !== 'all' && (
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
                       <span style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', fontWeight: 700 }}>
@@ -631,14 +628,42 @@ export const StoreAndWardrobeModal: React.FC<StoreAndWardrobeModalProps> = ({
                         <button
                           key={hex}
                           type="button"
+                          aria-label={`Tint ${slotFilter} ${hex}`}
                           onClick={async () => {
-                            const next = { ...previewCfg, customColors: { ...previewCfg.customColors, [slotFilter]: hex } };
+                            const next: AvatarConfig = {
+                              ...avatarConfig,
+                              customColors: { ...avatarConfig.customColors, [slotFilter]: hex },
+                            };
                             setPreviewCfg(next);
                             await onEquipConfig(next);
                           }}
-                          style={{ width: 20, height: 20, borderRadius: '50%', background: hex, border: '1px solid rgba(255,255,255,0.3)' }}
+                          style={{
+                            width: 22,
+                            height: 22,
+                            borderRadius: '50%',
+                            background: hex,
+                            border: avatarConfig.customColors?.[slotFilter] === hex
+                              ? '2px solid #00e5ff'
+                              : '1px solid rgba(255,255,255,0.35)',
+                          }}
                         />
                       ))}
+                      {avatarConfig.customColors?.[slotFilter] && (
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ padding: '3px 8px', fontSize: '0.7rem' }}
+                          onClick={async () => {
+                            const nextColors = { ...avatarConfig.customColors };
+                            delete nextColors[slotFilter];
+                            const next: AvatarConfig = { ...avatarConfig, customColors: nextColors };
+                            setPreviewCfg(next);
+                            await onEquipConfig(next);
+                          }}
+                        >
+                          Reset
+                        </button>
+                      )}
                     </div>
                   )}
 

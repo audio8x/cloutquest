@@ -3055,25 +3055,137 @@ app.get('/api/clout-city/rtc-config', (_req, res) => {
   res.json({ iceServers, wsPath: '/ws/clout-city' });
 });
 
-app.post('/api/clout-city/purchase', requireAuth, (req, res) => {
+// Durable Clout City profile & inventory store (Firestore + local disk fallback so refreshes NEVER lose purchases or progress)
+const CITY_PROFILES_CACHE_FILE = path.join(os.tmpdir(), 'cloutquest-city-profiles.json');
+const cityProfilesCache = new Map();
+try {
+  if (fs.existsSync(CITY_PROFILES_CACHE_FILE)) {
+    const parsed = JSON.parse(fs.readFileSync(CITY_PROFILES_CACHE_FILE, 'utf8'));
+    for (const [k, v] of Object.entries(parsed || {})) {
+      cityProfilesCache.set(k, v);
+    }
+  }
+} catch {
+  // start fresh cache
+}
+
+function flushCityProfilesDisk() {
+  try {
+    fs.writeFileSync(CITY_PROFILES_CACHE_FILE, JSON.stringify(Object.fromEntries(cityProfilesCache.entries())));
+  } catch {
+    // ignore disk errors
+  }
+}
+
+async function readStoredCityProfile(uid) {
+  let cached = cityProfilesCache.get(uid) || null;
+  try {
+    const snap = await withTimeout(db.collection('cloutCityProfiles').doc(uid).get(), 3500, 'City profile read');
+    if (snap.exists) {
+      const remote = snap.data();
+      const tLocal = Date.parse(cached?.updatedAt || '') || 0;
+      const tRemote = Date.parse(remote?.updatedAt || '') || 0;
+      if (!cached || tRemote >= tLocal) {
+        cached = remote;
+        cityProfilesCache.set(uid, cached);
+        flushCityProfilesDisk();
+      }
+    }
+  } catch {
+    // fallback to disk cache
+  }
+  return cached;
+}
+
+async function writeStoredCityProfile(uid, profile) {
+  const safeProfile = {
+    ...profile,
+    uid,
+    cloutCoins: Math.max(0, Math.round(Number(profile?.cloutCoins ?? 500))),
+    ownedItems: Array.from(new Set(Array.isArray(profile?.ownedItems) ? profile.ownedItems.map(String) : [])),
+    updatedAt: new Date().toISOString(),
+  };
+  cityProfilesCache.set(uid, safeProfile);
+  flushCityProfilesDisk();
+  try {
+    await withTimeout(db.collection('cloutCityProfiles').doc(uid).set(safeProfile, { merge: true }), 4000, 'City profile write');
+  } catch {
+    // kept safely in local cache
+  }
+  return safeProfile;
+}
+
+app.get('/api/clout-city/profile', requireAuth, async (req, res) => {
+  const profile = await readStoredCityProfile(req.user.uid);
+  res.json({ profile });
+});
+
+app.put('/api/clout-city/profile', requireAuth, async (req, res) => {
+  const incoming = req.body?.profile;
+  if (!incoming || typeof incoming !== 'object') {
+    return res.status(400).json({ error: 'Invalid profile payload.' });
+  }
+  const existing = await readStoredCityProfile(req.user.uid);
+  // Preserve union of owned items so no purchase is ever lost!
+  const mergedOwned = Array.from(
+    new Set([
+      ...(Array.isArray(existing?.ownedItems) ? existing.ownedItems : []),
+      ...(Array.isArray(incoming.ownedItems) ? incoming.ownedItems : []),
+    ])
+  );
+  const saved = await writeStoredCityProfile(req.user.uid, {
+    ...(existing || {}),
+    ...incoming,
+    ownedItems: mergedOwned,
+  });
+  return res.json({ ok: true, profile: saved });
+});
+
+app.post('/api/clout-city/purchase', requireAuth, async (req, res) => {
   const { itemId, priceCoins, currentBalance } = req.body || {};
   const cleanId = String(itemId || '').trim();
   const price = Math.round(Number(priceCoins));
-  const balance = Math.round(Number(currentBalance));
+  const existing = await readStoredCityProfile(req.user.uid);
+  const balance = Number.isFinite(Number(existing?.cloutCoins))
+    ? Math.round(Number(existing.cloutCoins))
+    : Math.round(Number(currentBalance ?? 500));
+
   if (!cleanId || cleanId.length > 90 || !/^(hair_|cloth_|facial_|brow_|tattoo_|makeup_|piercing_)/.test(cleanId)) {
     return res.status(400).json({ error: 'Invalid cosmetic catalog item ID.' });
   }
   if (!Number.isFinite(price) || price < 0 || price > 50000) {
     return res.status(400).json({ error: 'Invalid item price.' });
   }
+  const alreadyOwned = Array.isArray(existing?.ownedItems) && existing.ownedItems.includes(cleanId);
+  if (alreadyOwned) {
+    return res.json({
+      ok: true,
+      alreadyOwned: true,
+      itemId: cleanId,
+      priceCoins: 0,
+      newBalance: balance,
+      ownedItems: existing.ownedItems,
+      verifiedAt: new Date().toISOString(),
+    });
+  }
   if (!Number.isFinite(balance) || balance < price) {
     return res.status(400).json({ error: 'Insufficient CloutCoins for this cosmetic item.' });
   }
+
+  const newBalance = Math.max(0, balance - price);
+  const nextOwned = Array.from(new Set([...(existing?.ownedItems || []), cleanId]));
+  await writeStoredCityProfile(req.user.uid, {
+    ...(existing || { uid: req.user.uid }),
+    cloutCoins: newBalance,
+    ownedItems: nextOwned,
+  });
+
   return res.json({
     ok: true,
     itemId: cleanId,
     priceCoins: price,
-    newBalance: balance - price,
+    newBalance,
+    ownedItems: nextOwned,
     verifiedAt: new Date().toISOString(),
   });
 });
@@ -3086,14 +3198,33 @@ registerCloutRecordsRoutes(app, {
   grantXpAndBadges,
 });
 
-// Serve Vite production bundle
+// Serve Vite production bundle (never cache index.html or sw.js so deploys take effect immediately!)
 const distDir = path.join(__dirname, 'dist');
 if (fs.existsSync(distDir)) {
-  app.use(express.static(distDir, { maxAge: '1h' }));
+  app.use(
+    '/assets',
+    express.static(path.join(distDir, 'assets'), {
+      maxAge: '7d',
+      immutable: true,
+      fallthrough: false,
+    })
+  );
+  app.use(
+    express.static(distDir, {
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('index.html') || filePath.endsWith('sw.js') || filePath.endsWith('.webmanifest')) {
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        } else {
+          res.setHeader('Cache-Control', 'public, max-age=3600');
+        }
+      },
+    })
+  );
   app.get('*', (req, res) => {
-    if (req.path.startsWith('/api/')) {
-      return res.status(404).json({ error: 'API route not found.' });
+    if (req.path.startsWith('/api/') || req.path.startsWith('/assets/')) {
+      return res.status(404).json({ error: 'Resource not found.' });
     }
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     return res.sendFile(path.join(distDir, 'index.html'));
   });
 }
@@ -3102,7 +3233,7 @@ const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws/clout-city', maxPayload: 128 * 1024 });
 
 // Authoritative deduplicated multiplayer roster keyed strictly by uid (prevents duplicate avatars!)
-const cityClients = new Map(); // uid -> { ws, player }
+const cityClients = new Map(); // uid -> { ws, player, lastSeenMs }
 
 function safeSend(ws, obj) {
   if (ws && ws.readyState === 1) {
@@ -3126,6 +3257,22 @@ function broadcastCity(obj, excludeUid = '') {
     }
   }
 }
+
+// Periodically prune stale / half-open WebSocket connections so ghost avatars NEVER remain!
+setInterval(() => {
+  const now = Date.now();
+  for (const [uid, entry] of Array.from(cityClients.entries())) {
+    if (entry.ws.readyState !== 1 || now - (entry.lastSeenMs || 0) > 35_000) {
+      cityClients.delete(uid);
+      try {
+        entry.ws.terminate();
+      } catch {
+        // ignore
+      }
+      broadcastCity({ type: 'player_leave', uid }, uid);
+    }
+  }
+}, 15_000).unref();
 
 wss.on('connection', (ws) => {
   let authedUid = '';
@@ -3158,6 +3305,7 @@ wss.on('connection', (ws) => {
       // Replace any previous socket for the same uid so duplicate avatars NEVER occur!
       const prev = cityClients.get(resolvedUid);
       if (prev && prev.ws !== ws) {
+        cityClients.delete(resolvedUid);
         try {
           prev.ws.close(4001, 'Replaced by newer Clout City session');
         } catch {
@@ -3171,22 +3319,26 @@ wss.on('connection', (ws) => {
         displayName: String(msg.displayName || 'Challenger').slice(0, 48),
         handle: String(msg.handle || 'player').slice(0, 28),
         level: Math.max(1, Math.min(999, Number(msg.level) || 1)),
-        x: Number.isFinite(Number(msg.x)) ? Number(msg.x) : 0,
-        y: Number.isFinite(Number(msg.y)) ? Number(msg.y) : 0,
-        z: Number.isFinite(Number(msg.z)) ? Number(msg.z) : 6,
-        rotY: Number.isFinite(Number(msg.rotY)) ? Number(msg.rotY) : 0,
+        x: Number.isFinite(Number(msg.x)) ? Math.max(-44, Math.min(44, Number(msg.x))) : 0,
+        y: Number.isFinite(Number(msg.y)) ? Math.max(0, Math.min(12, Number(msg.y))) : 0,
+        z: Number.isFinite(Number(msg.z)) ? Math.max(-38, Math.min(40, Number(msg.z))) : 9.2,
+        rotY: Number.isFinite(Number(msg.rotY)) ? Number(msg.rotY) : Math.PI,
         moving: false,
+        running: false,
+        jumping: false,
         emote: '',
         speaking: false,
         crewChannel: String(msg.crewChannel || '').slice(0, 40),
         avatarConfig: msg.avatarConfig && typeof msg.avatarConfig === 'object' ? msg.avatarConfig : {},
       };
-      cityClients.set(authedUid, { ws, player });
+      cityClients.set(authedUid, { ws, player, lastSeenMs: Date.now() });
 
-      // Send full world snapshot to the joining player
+      // Send world snapshot EXCLUDING the joining player's own uid (guarantees zero self-duplicates!)
       safeSend(ws, {
         type: 'world_snapshot',
-        players: Array.from(cityClients.values()).map((c) => c.player),
+        players: Array.from(cityClients.values())
+          .filter((c) => c.player.uid !== authedUid)
+          .map((c) => c.player),
       });
       // Announce arrival to everyone else
       broadcastCity({ type: 'player_update', player }, authedUid);
@@ -3195,15 +3347,23 @@ wss.on('connection', (ws) => {
 
     if (!authedUid) return;
     const entry = cityClients.get(authedUid);
-    if (!entry) return;
+    if (!entry || entry.ws !== ws) return;
+    entry.lastSeenMs = Date.now();
+
+    if (type === 'ping') {
+      safeSend(ws, { type: 'pong', t: Date.now() });
+      return;
+    }
 
     if (type === 'state') {
       const p = entry.player;
-      if (Number.isFinite(Number(msg.x))) p.x = Math.max(-60, Math.min(60, Number(msg.x)));
-      if (Number.isFinite(Number(msg.y))) p.y = Math.max(-5, Math.min(20, Number(msg.y)));
-      if (Number.isFinite(Number(msg.z))) p.z = Math.max(-60, Math.min(60, Number(msg.z)));
+      if (Number.isFinite(Number(msg.x))) p.x = Math.max(-44, Math.min(44, Number(msg.x)));
+      if (Number.isFinite(Number(msg.y))) p.y = Math.max(0, Math.min(12, Number(msg.y)));
+      if (Number.isFinite(Number(msg.z))) p.z = Math.max(-38, Math.min(40, Number(msg.z)));
       if (Number.isFinite(Number(msg.rotY))) p.rotY = Number(msg.rotY);
       p.moving = Boolean(msg.moving);
+      p.running = Boolean(msg.running);
+      p.jumping = Boolean(msg.jumping);
       p.emote = ['wave', 'hype'].includes(msg.emote) ? msg.emote : '';
       p.speaking = Boolean(msg.speaking);
       if (typeof msg.crewChannel === 'string') p.crewChannel = msg.crewChannel.slice(0, 40);

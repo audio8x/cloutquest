@@ -210,6 +210,8 @@ export interface CloutCityPlayerProfile {
   voiceOptIn: boolean;
   ageConfirmed: boolean;
   blockedUids: string[];
+  lastSafePos?: { x: number; z: number; rotY: number };
+  graphicsQuality?: 'auto' | 'low' | 'medium' | 'high' | 'ultra';
   updatedAt: string;
 }
 
@@ -223,6 +225,8 @@ export interface RemotePlayerState {
   z: number;
   rotY: number;
   moving: boolean;
+  running?: boolean;
+  jumping?: boolean;
   emote: '' | 'wave' | 'hype';
   speaking: boolean;
   crewChannel: string;

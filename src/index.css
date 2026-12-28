@@ -829,7 +829,14 @@ a {
     display: none;
   }
   .cq-mobile-logo span {
-    font-size: 0.92rem;
+    font-size: 0.88rem;
+  }
+  #topbar-signin-btn {
+    padding: 7px 10px !important;
+    font-size: 0.74rem !important;
+  }
+  .cq-topbar-actions .btn-ghost {
+    padding: 7px 8px !important;
   }
 }
 
@@ -840,6 +847,33 @@ a {
 
 .spin {
   animation: cqSpin 1s linear infinite;
+}
+
+.cq-store-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
+  gap: 14px;
+  overflow: hidden;
+}
+
+.cq-store-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 300px;
+}
+
+@media (max-width: 768px) {
+  .cq-store-split {
+    grid-template-columns: 1fr;
+    grid-template-rows: 220px minmax(0, 1fr);
+  }
+  .cq-store-stage {
+    min-height: 220px;
+    height: 220px;
+  }
 }
 
 @media (max-width: 560px) {

@@ -85,7 +85,7 @@ export class CloutCityRealtimeEngine {
     avatarConfig: AvatarConfig;
     blockedUids: string[];
   }) {
-    this.myUid = identity.uid;
+    this.myUid = String(identity.uid || '').trim();
     this.myDisplayName = identity.displayName;
     this.myHandle = identity.handle;
     this.myLevel = identity.level;
@@ -112,6 +112,19 @@ export class CloutCityRealtimeEngine {
 
   private async openWebSocket(initialAvatar: AvatarConfig) {
     if (this.destroyed) return;
+    if (this.reconnectTimer) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.onclose = null;
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
     this.callbacks.onConnectionChange('connecting');
 
     let token = '';
@@ -127,7 +140,7 @@ export class CloutCityRealtimeEngine {
     this.ws = ws;
 
     ws.onopen = () => {
-      if (this.destroyed) {
+      if (this.destroyed || this.ws !== ws) {
         ws.close();
         return;
       }
@@ -149,6 +162,7 @@ export class CloutCityRealtimeEngine {
     };
 
     ws.onmessage = (evt) => {
+      if (this.ws !== ws) return;
       try {
         const msg = JSON.parse(String(evt.data));
         this.handleWsMessage(msg);
@@ -158,7 +172,10 @@ export class CloutCityRealtimeEngine {
     };
 
     ws.onclose = () => {
+      if (this.ws !== ws) return;
       this.callbacks.onConnectionChange('disconnected');
+      this.remotePlayers.clear();
+      this.emitPlayers();
       if (!this.destroyed) {
         this.reconnectTimer = window.setTimeout(() => {
           void this.openWebSocket(initialAvatar);
@@ -183,6 +200,8 @@ export class CloutCityRealtimeEngine {
     z: number;
     rotY: number;
     moving: boolean;
+    running?: boolean;
+    jumping?: boolean;
     emote: '' | 'wave' | 'hype';
     avatarConfig?: AvatarConfig;
   }) {
@@ -194,6 +213,8 @@ export class CloutCityRealtimeEngine {
       z: Number(state.z.toFixed(2)),
       rotY: Number(state.rotY.toFixed(3)),
       moving: state.moving,
+      running: Boolean(state.running),
+      jumping: Boolean(state.jumping),
       emote: state.emote,
       speaking: this.localSpeaking,
       crewChannel: this.crewChannel,
@@ -761,13 +782,30 @@ export class CloutCityRealtimeEngine {
       }
     }
 
+    // Reap stale remote players that stopped sending updates (>22s) so ghost avatars never linger!
+    const nowMs = Date.now();
+    let prunedStale = false;
+    for (const [uid, rp] of Array.from(this.remotePlayers.entries())) {
+      if (uid === this.myUid || nowMs - (rp.lastSeenMs || 0) > 22_000) {
+        this.remotePlayers.delete(uid);
+        this.closePeer(uid);
+        prunedStale = true;
+      }
+    }
+    if (prunedStale) {
+      this.emitPlayers();
+      peerStateChanged = true;
+    }
+
     if (peerStateChanged) {
       this.emitVoicePeers();
     }
   }
 
   private emitPlayers() {
-    const visible = Array.from(this.remotePlayers.values()).filter((p) => !this.blockedUids.has(p.uid));
+    const visible = Array.from(this.remotePlayers.values()).filter(
+      (p) => p.uid && p.uid.trim() !== this.myUid && !this.blockedUids.has(p.uid)
+    );
     this.callbacks.onPlayersChange(visible);
   }
 

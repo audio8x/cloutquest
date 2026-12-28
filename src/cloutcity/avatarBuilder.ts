@@ -1240,6 +1240,14 @@ export function buildArticulatedAvatar(
   speakingSprite.position.set(0, 0.55, 0);
   head.add(speakingSprite);
 
+  // Enable real-time shadow casting & receiving for realistic grounded characters
+  root.traverse((obj) => {
+    if (obj instanceof THREE.Mesh) {
+      obj.castShadow = !lowDetail;
+      obj.receiveShadow = true;
+    }
+  });
+
   const dispose = () => {
     root.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {
@@ -1269,31 +1277,59 @@ export function buildArticulatedAvatar(
 }
 
 /**
- * Shared skeletal animation updater (60fps idle breathing, natural walk cycle, emotes, speaking pulse).
+ * Shared skeletal animation updater (60fps idle breathing, natural walk cycle,
+ * athletic running/sprint cycle, mid-air jumping pose, emotes, and speaking pulse).
  */
 export function animateAvatarRig(
   rig: ArticulatedAvatarRig,
   timeSec: number,
-  state: { moving: boolean; emote?: '' | 'wave' | 'hype'; speaking?: boolean }
+  state: {
+    moving: boolean;
+    running?: boolean;
+    jumping?: boolean;
+    verticalVel?: number;
+    emote?: '' | 'wave' | 'hype';
+    speaking?: boolean;
+  }
 ) {
-  if (state.moving) {
-    const walkPhase = timeSec * 8.5;
-    const swing = Math.sin(walkPhase) * 0.58;
+  if (state.jumping) {
+    // Athletic jump arc: tuck hips/legs slightly and raise arms naturally
+    const rising = (state.verticalVel ?? 0) > 0;
+    rig.leftHip.rotation.x += ((rising ? -0.58 : -0.24) - rig.leftHip.rotation.x) * 0.25;
+    rig.rightHip.rotation.x += ((rising ? 0.36 : 0.14) - rig.rightHip.rotation.x) * 0.25;
+    rig.leftShoulder.rotation.x += ((-0.85) - rig.leftShoulder.rotation.x) * 0.22;
+    rig.rightShoulder.rotation.x += ((-0.65) - rig.rightShoulder.rotation.x) * 0.22;
+    rig.leftShoulder.rotation.z = 0.28;
+    rig.rightShoulder.rotation.z = -0.28;
+    rig.spine.rotation.x += ((rising ? 0.14 : -0.06) - rig.spine.rotation.x) * 0.22;
+    rig.hips.position.y = 0.92;
+  } else if (state.moving) {
+    const isRun = Boolean(state.running);
+    const freq = isRun ? 12.8 : 8.4;
+    const stride = isRun ? 0.86 : 0.56;
+    const armStride = isRun ? 0.95 : 0.68;
+    const phase = timeSec * freq;
+    const swing = Math.sin(phase) * stride;
+
     rig.leftHip.rotation.x = swing;
     rig.rightHip.rotation.x = -swing;
-    rig.leftShoulder.rotation.x = -swing * 0.72;
-    rig.rightShoulder.rotation.x = swing * 0.72;
-    rig.leftShoulder.rotation.z = 0.08;
-    rig.rightShoulder.rotation.z = -0.08;
-    rig.hips.position.y = 0.92 + Math.abs(Math.sin(walkPhase)) * 0.035;
-    rig.spine.rotation.y = Math.sin(walkPhase) * 0.07;
+    rig.leftShoulder.rotation.x = -Math.sin(phase) * armStride;
+    rig.rightShoulder.rotation.x = Math.sin(phase) * armStride;
+    rig.leftShoulder.rotation.z = isRun ? 0.16 : 0.08;
+    rig.rightShoulder.rotation.z = isRun ? -0.16 : -0.08;
+    rig.hips.position.y = 0.92 + Math.abs(Math.sin(phase)) * (isRun ? 0.06 : 0.032);
+    rig.spine.rotation.y = Math.sin(phase) * (isRun ? 0.12 : 0.065);
+    rig.spine.rotation.x += ((isRun ? 0.16 : 0.04) - rig.spine.rotation.x) * 0.2;
+    rig.head.rotation.y *= 0.85;
   } else {
-    // Natural idle breathing
-    const breath = Math.sin(timeSec * 2.1);
-    rig.leftHip.rotation.x *= 0.85;
-    rig.rightHip.rotation.x *= 0.85;
-    rig.hips.position.y = 0.92 + breath * 0.008;
-    rig.spine.rotation.y *= 0.88;
+    // Natural idle breathing & subtle ambient head glance
+    const breath = Math.sin(timeSec * 2.0);
+    rig.leftHip.rotation.x *= 0.82;
+    rig.rightHip.rotation.x *= 0.82;
+    rig.hips.position.y = 0.92 + breath * 0.009;
+    rig.spine.rotation.y *= 0.86;
+    rig.spine.rotation.x *= 0.82;
+    rig.head.rotation.y = Math.sin(timeSec * 0.65) * 0.08;
 
     if (state.emote === 'wave') {
       rig.rightShoulder.rotation.x = -2.35;

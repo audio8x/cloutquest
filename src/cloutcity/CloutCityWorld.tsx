@@ -21,6 +21,13 @@ import {
   Zap,
   ShoppingBag,
   Disc3,
+  Sun,
+  Moon,
+  Sunset,
+  SlidersHorizontal,
+  LifeBuoy,
+  ArrowUp,
+  Footprints,
 } from 'lucide-react';
 import { PublicProfile, Team } from '../types';
 import { apiRequest } from '../utils/api';
@@ -40,6 +47,21 @@ import { loadCloutCityProfile, saveCloutCityProfile } from './storage';
 import { CharacterCreatorStudio } from './CharacterCreatorStudio';
 import { StoreAndWardrobeModal } from './StoreAndWardrobeModal';
 import { CloutRecordsInterior3D, StudioStationTarget } from './CloutRecordsInterior3D';
+import {
+  detectDeviceGraphicsTier,
+  getGraphicsSettings,
+  GraphicsQualityPreset,
+  ResolvedGraphicsTier,
+} from './cityAssets';
+import {
+  buildCloutCityEnvironment,
+  clampCameraAgainstColliders,
+  resolveBuildingExitSpawn,
+  resolveSlideMovement,
+  TimeOfDayMode,
+  validateAndResolveSpawn,
+  WorldCollider,
+} from './cityWorldBuilder';
 
 interface CloutCityWorldProps {
   currentUserId?: string;
@@ -56,41 +78,33 @@ interface RemoteRigEntry {
   configHash: string;
   lowDetail: boolean;
   targetX: number;
+  targetY: number;
   targetZ: number;
   targetRotY: number;
   moving: boolean;
+  running: boolean;
+  jumping: boolean;
   emote: '' | 'wave' | 'hype';
   speaking: boolean;
 }
 
-function makeBuildingSignSprite(title: string, subtitle: string, accentHex: string): THREE.Sprite {
-  const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    ctx.fillStyle = 'rgba(7, 7, 18, 0.9)';
-    ctx.strokeStyle = accentHex;
-    ctx.lineWidth = 6;
-    ctx.beginPath();
-    ctx.roundRect(8, 8, 496, 112, 22);
-    ctx.fill();
-    ctx.stroke();
+function normalizeAngleDelta(from: number, to: number): number {
+  let d = (to - from) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
 
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 34px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(title, 256, 58);
-
-    ctx.fillStyle = accentHex;
-    ctx.font = 'bold 19px sans-serif';
-    ctx.fillText(subtitle.slice(0, 44), 256, 96);
+function purgeExistingLocalAvatars(scene: THREE.Scene) {
+  const stale: THREE.Object3D[] = [];
+  for (const child of scene.children) {
+    if (child.userData?.entityType === 'local_player') {
+      stale.push(child);
+    }
   }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true }));
-  sprite.scale.set(8.2, 2.05, 1);
-  return sprite;
+  for (const obj of stale) {
+    scene.remove(obj);
+  }
 }
 
 export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
@@ -110,8 +124,17 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
   const [nearbyBuilding, setNearbyBuilding] = useState<CityBuildingDef | null>(null);
   const [showCityMap, setShowCityMap] = useState(false);
   const [showVoiceDrawer, setShowVoiceDrawer] = useState(false);
+  const [showGraphicsBar, setShowGraphicsBar] = useState(false);
   const [showVoiceConsentModal, setShowVoiceConsentModal] = useState(false);
   const [ageCheckbox, setAgeCheckbox] = useState(false);
+
+  // Graphics Quality, Time of Day & Performance State
+  const [graphicsPreset, setGraphicsPreset] = useState<GraphicsQualityPreset>('auto');
+  const [autoTierOverride, setAutoTierOverride] = useState<ResolvedGraphicsTier>(() => detectDeviceGraphicsTier());
+  const [timeOfDayMode, setTimeOfDayMode] = useState<TimeOfDayMode>('sunset');
+  const [fpsReadout, setFpsReadout] = useState<number>(60);
+  const [sprintToggle, setSprintToggle] = useState(false);
+  const [thumbVisual, setThumbVisual] = useState({ x: 0, y: 0 });
 
   // Realtime multiplayer & voice state
   const [netStatus, setNetStatus] = useState<'connecting' | 'connected' | 'disconnected'>('disconnected');
@@ -126,34 +149,61 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
   const [incomingCall, setIncomingCall] = useState<IncomingCallPayload | null>(null);
   const [activeCall, setActiveCall] = useState<{ uid: string; name: string } | null>(null);
 
-  // 3D World Refs
+  // 3D World & Physics Refs
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
+  const collidersRef = useRef<WorldCollider[]>([]);
   const localRigRef = useRef<ArticulatedAvatarRig | null>(null);
   const remoteRigsRef = useRef<Map<string, RemoteRigEntry>>(new Map());
   const engineRef = useRef<CloutCityRealtimeEngine | null>(null);
 
-  const playerPosRef = useRef({ x: 0, y: 0, z: 6, rotY: Math.PI });
-  const cameraYawRef = useRef(0);
+  // Validated Outdoor Sidewalk Spawn Ref (never inside a building or fountain!)
+  const playerPosRef = useRef({ x: 0, y: 0, z: 9.2, rotY: Math.PI, vy: 0, grounded: true });
+  const cameraOrbitRef = useRef({ yaw: 0, pitch: 0.24 });
   const keysRef = useRef<Set<string>>(new Set());
   const joyVecRef = useRef({ x: 0, z: 0 });
+  const sprintToggleRef = useRef(false);
+  const jumpRequestRef = useRef(false);
   const emoteRef = useRef<'' | 'wave' | 'hype'>('');
   const localSpeakingRef = useRef(false);
-  const avatarCfgRef = useRef<AvatarConfig | null>(null);
-  const orbitDragRef = useRef<{ active: boolean; lastX: number }>({ active: false, lastX: 0 });
-  const thumbRef = useRef<{ active: boolean; cx: number; cy: number }>({ active: false, cx: 0, cy: 0 });
+  const timeOfDayRef = useRef<TimeOfDayMode>('sunset');
+  const dayClockRef = useRef<number>(0.735); // Start at GTA 6 golden sunset!
+  const cityProfileRef = useRef<CloutCityPlayerProfile | null>(null);
+  const orbitDragRef = useRef<{ active: boolean; pointerId: number; lastX: number; lastY: number }>({
+    active: false,
+    pointerId: -1,
+    lastX: 0,
+    lastY: 0,
+  });
+  const thumbRef = useRef<{ active: boolean; pointerId: number; cx: number; cy: number }>({
+    active: false,
+    pointerId: -1,
+    cx: 0,
+    cy: 0,
+  });
+
+  const resolvedGfx = useMemo(
+    () => getGraphicsSettings(graphicsPreset, autoTierOverride),
+    [graphicsPreset, autoTierOverride]
+  );
 
   useEffect(() => {
     localSpeakingRef.current = localSpeaking;
   }, [localSpeaking]);
 
   useEffect(() => {
-    if (cityProfile?.avatarConfig) {
-      avatarCfgRef.current = cityProfile.avatarConfig;
-    }
-  }, [cityProfile?.avatarConfig]);
+    sprintToggleRef.current = sprintToggle;
+  }, [sprintToggle]);
 
-  // Load player's persistent Clout City profile & auto-open full-screen Studio on first entry!
+  useEffect(() => {
+    timeOfDayRef.current = timeOfDayMode;
+  }, [timeOfDayMode]);
+
+  useEffect(() => {
+    cityProfileRef.current = cityProfile;
+  }, [cityProfile]);
+
+  // Load persistent Clout City profile, saved graphics preset & safe spawn coordinates!
   useEffect(() => {
     if (!currentUserId) {
       setCityProfile(null);
@@ -163,6 +213,17 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
     setLoadingProfile(true);
     void loadCloutCityProfile(currentUserId).then((loaded) => {
       setCityProfile(loaded);
+      if (loaded.graphicsQuality) {
+        setGraphicsPreset(loaded.graphicsQuality);
+      }
+      if (loaded.lastSafePos) {
+        playerPosRef.current.x = loaded.lastSafePos.x;
+        playerPosRef.current.z = loaded.lastSafePos.z;
+        playerPosRef.current.rotY = loaded.lastSafePos.rotY;
+        playerPosRef.current.y = 0;
+        playerPosRef.current.vy = 0;
+        playerPosRef.current.grounded = true;
+      }
       setLoadingProfile(false);
       if (!loaded.hasCreatedCharacter) {
         setShowStudio(true);
@@ -174,16 +235,22 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
 
   const persistProfile = useCallback(async (next: CloutCityPlayerProfile) => {
     setCityProfile(next);
+    cityProfileRef.current = next;
     const saved = await saveCloutCityProfile(next);
     setCityProfile(saved);
+    cityProfileRef.current = saved;
     return saved;
   }, []);
 
-  // Connect real-time multiplayer + WebRTC voice signaling engine
+  // Connect real-time multiplayer + WebRTC voice signaling engine (strictly 1 socket per uid!)
   useEffect(() => {
     if (!currentUserId || !cityProfile) return;
+    const cleanUid = currentUserId.trim();
     const engine = new CloutCityRealtimeEngine({
-      onPlayersChange: (players) => setRemotePlayers(players),
+      onPlayersChange: (players) => {
+        // Double-guard: NEVER allow local player uid into remotePlayers!
+        setRemotePlayers(players.filter((p) => p.uid && p.uid.trim() !== cleanUid));
+      },
       onVoicePeersChange: (peers) => setVoicePeers(peers),
       onLocalSpeakingChange: (sp, lvl) => {
         setLocalSpeaking(sp);
@@ -197,7 +264,7 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
     engineRef.current = engine;
 
     void engine.connect({
-      uid: currentUserId,
+      uid: cleanUid,
       displayName: currentProfile?.displayName || 'Challenger',
       handle: currentProfile?.handle || 'player',
       level: currentProfile?.level || 1,
@@ -208,6 +275,7 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
     return () => {
       engine.destroy();
       engineRef.current = null;
+      setRemotePlayers([]);
     };
   }, [currentUserId, Boolean(cityProfile)]);
 
@@ -218,177 +286,146 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
     }
   }, [cityProfile?.blockedUids]);
 
-  // Build & run the 3D Clout City World scene
+  // Build & run the upgraded GTA-style 3D Clout City World scene!
   useEffect(() => {
     const container = canvasMountRef.current;
     if (!container || !cityProfile || insideCloutRecords) return;
 
-    const width = container.clientWidth || 800;
+    const width = container.clientWidth || 840;
     const height = container.clientHeight || 540;
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color('#060612');
-    scene.fog = new THREE.FogExp2('#080818', 0.014);
+    scene.background = new THREE.Color('#1a1834');
+    scene.fog = new THREE.FogExp2('#2b1e48', resolvedGfx.fogDensity);
     sceneRef.current = scene;
 
-    const camera = new THREE.PerspectiveCamera(56, width / height, 0.2, 160);
+    const camera = new THREE.PerspectiveCamera(56, width / height, 0.2, resolvedGfx.drawDistance);
     let renderer: THREE.WebGLRenderer;
     try {
-      renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+      renderer = new THREE.WebGLRenderer({
+        antialias: resolvedGfx.antialias,
+        powerPreference: 'high-performance',
+      });
     } catch {
       return;
     }
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setPixelRatio(resolvedGfx.pixelRatio);
     renderer.setSize(width, height);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.12;
+    renderer.toneMappingExposure = 1.1;
+    renderer.shadowMap.enabled = resolvedGfx.shadowsEnabled;
+    if (resolvedGfx.shadowsEnabled) {
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    }
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
 
-    // City Neon Night Lighting
-    scene.add(new THREE.AmbientLight('#b4c6fc', 0.72));
-    const moon = new THREE.DirectionalLight('#e0e7ff', 1.2);
-    moon.position.set(18, 34, 22);
-    scene.add(moon);
+    // 1. Build entire urban world & register ALL solid colliders FIRST before spawning character!
+    const world = buildCloutCityEnvironment(scene, resolvedGfx);
+    collidersRef.current = world.colliders;
 
-    const plazaGlow = new THREE.PointLight('#a855f7', 3.5, 42);
-    plazaGlow.position.set(0, 8, 0);
-    scene.add(plazaGlow);
-
-    // Ground & Neon Boulevard Grid
-    const ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(130, 130),
-      new THREE.MeshStandardMaterial({ color: '#0c0c18', roughness: 0.88, metalness: 0.12 })
+    // 2. Validate spawn point against ALL buildings, fountain, trees & cars so player NEVER spawns stuck!
+    const safeSpawn = validateAndResolveSpawn(
+      playerPosRef.current.x,
+      playerPosRef.current.z,
+      playerPosRef.current.rotY,
+      world.colliders
     );
-    ground.rotation.x = -Math.PI / 2;
-    scene.add(ground);
+    playerPosRef.current.x = safeSpawn.x;
+    playerPosRef.current.y = 0;
+    playerPosRef.current.z = safeSpawn.z;
+    playerPosRef.current.rotY = safeSpawn.rotY;
+    playerPosRef.current.vy = 0;
+    playerPosRef.current.grounded = true;
 
-    const grid = new THREE.GridHelper(110, 44, '#a855f7', '#1e1b4b');
-    grid.position.y = 0.015;
-    scene.add(grid);
-
-    // Central CloutQuest Plaza Hologram Fountain
-    const plazaPad = new THREE.Mesh(
-      new THREE.CylinderGeometry(5.5, 6.0, 0.24, 32),
-      new THREE.MeshStandardMaterial({ color: '#14142b', roughness: 0.4, metalness: 0.6 })
-    );
-    plazaPad.position.y = 0.12;
-    scene.add(plazaPad);
-
-    const plazaRing = new THREE.Mesh(
-      new THREE.TorusGeometry(5.6, 0.08, 10, 48),
-      new THREE.MeshStandardMaterial({ color: '#00e5ff', emissive: '#00e5ff', emissiveIntensity: 1.6 })
-    );
-    plazaRing.rotation.x = Math.PI / 2;
-    plazaRing.position.y = 0.25;
-    scene.add(plazaRing);
-
-    const monument = new THREE.Mesh(
-      new THREE.OctahedronGeometry(1.35, 0),
-      new THREE.MeshStandardMaterial({
-        color: '#f5c542',
-        emissive: '#a855f7',
-        emissiveIntensity: 0.75,
-        metalness: 0.9,
-        roughness: 0.15,
-      })
-    );
-    monument.position.set(0, 2.7, 0);
-    scene.add(monument);
-
-    // Build all 9 Interactive Clout City Businesses & Apartment!
-    const doorPortals: THREE.Mesh[] = [];
-    for (const b of CLOUT_CITY_BUILDINGS) {
-      const bodyMat = new THREE.MeshStandardMaterial({ color: '#131326', roughness: 0.55, metalness: 0.35 });
-      const bMesh = new THREE.Mesh(new THREE.BoxGeometry(b.width, b.height, b.depth), bodyMat);
-      bMesh.position.set(b.x, b.height / 2, b.z);
-      scene.add(bMesh);
-
-      // Glowing Roof Neon Trim
-      const trimMat = new THREE.MeshStandardMaterial({
-        color: b.accentHex,
-        emissive: b.accentHex,
-        emissiveIntensity: 1.6,
-      });
-      const roofTrim = new THREE.Mesh(new THREE.BoxGeometry(b.width + 0.25, 0.22, b.depth + 0.25), trimMat);
-      roofTrim.position.set(b.x, b.height + 0.05, b.z);
-      scene.add(roofTrim);
-
-      // Illuminated Glass Storefront Door Facing Plaza
-      const doorFaceZ = b.doorZ > b.z ? b.z + b.depth / 2 + 0.04 : b.z - b.depth / 2 - 0.04;
-      const glass = new THREE.Mesh(
-        new THREE.PlaneGeometry(3.4, 3.6),
-        new THREE.MeshStandardMaterial({
-          color: b.accentHex,
-          emissive: b.accentHex,
-          emissiveIntensity: 0.65,
-          transparent: true,
-          opacity: 0.72,
-          side: THREE.DoubleSide,
-        })
-      );
-      glass.position.set(b.doorX, 1.85, doorFaceZ);
-      scene.add(glass);
-
-      // Pulsing Walk-In Entry Portal Ring on Ground
-      const portal = new THREE.Mesh(
-        new THREE.TorusGeometry(1.55, 0.09, 10, 32),
-        trimMat
-      );
-      portal.rotation.x = Math.PI / 2;
-      portal.position.set(b.doorX, 0.08, b.doorZ);
-      scene.add(portal);
-      doorPortals.push(portal);
-
-      // Readable Neon Building Sign
-      const sign = makeBuildingSignSprite(b.name, b.subtitle, b.accentHex);
-      sign.position.set(b.x, b.height + 1.8, b.z);
-      scene.add(sign);
-    }
-
-    // Background Neon Skyline Silhouette Towers
-    const towerCoords = [
-      [-48, -42, 26], [-24, -46, 34], [0, -48, 42], [26, -45, 31], [48, -40, 28],
-      [-52, 0, 24], [52, 0, 27], [-46, 44, 30], [46, 44, 33],
-    ];
-    const towerMat = new THREE.MeshStandardMaterial({ color: '#0c0c1b', roughness: 0.7, metalness: 0.3 });
-    for (const [tx, tz, th] of towerCoords) {
-      const tMesh = new THREE.Mesh(new THREE.BoxGeometry(9, th, 9), towerMat);
-      tMesh.position.set(tx, th / 2, tz);
-      scene.add(tMesh);
-    }
-
-    // Local Player Articulated Avatar
-    const localRig = buildArticulatedAvatar(cityProfile.avatarConfig, {
+    // 3. Spawn strictly ONE locally controlled character (purge any stale local meshes first!)
+    purgeExistingLocalAvatars(scene);
+    const initialCfg = cityProfileRef.current?.avatarConfig || cityProfile.avatarConfig;
+    const localRig = buildArticulatedAvatar(initialCfg, {
       displayName: currentProfile?.displayName || 'You',
       level: currentProfile?.level || 1,
       showNameplate: true,
       lowDetail: false,
     });
+    localRig.root.userData.entityType = 'local_player';
     localRig.root.position.set(playerPosRef.current.x, 0, playerPosRef.current.z);
     localRig.root.rotation.y = playerPosRef.current.rotY;
     scene.add(localRig.root);
     localRigRef.current = localRig;
 
+    // Position camera cleanly behind player immediately on frame 0
+    const initCam = clampCameraAgainstColliders(
+      playerPosRef.current.x,
+      1.65,
+      playerPosRef.current.z,
+      playerPosRef.current.x + Math.sin(cameraOrbitRef.current.yaw) * 6.2,
+      3.4,
+      playerPosRef.current.z + Math.cos(cameraOrbitRef.current.yaw) * 6.2,
+      world.colliders
+    );
+    camera.position.set(initCam.x, initCam.y, initCam.z);
+    camera.lookAt(playerPosRef.current.x, 1.55, playerPosRef.current.z);
+
     const clock = new THREE.Clock();
     let lastNetSend = 0;
+    let lastSavePosSec = 0;
     let lastNearbyId = '';
     let animId = 0;
+    let fpsFrames = 0;
+    let fpsAccum = 0;
+    let lowFpsStreak = 0;
 
     const animate = () => {
       animId = window.requestAnimationFrame(animate);
       const dt = Math.min(0.05, clock.getDelta());
       const elapsed = clock.getElapsedTime();
 
-      monument.rotation.y = elapsed * 0.7;
-      monument.position.y = 2.6 + Math.sin(elapsed * 2) * 0.22;
-
-      for (const p of doorPortals) {
-        const s = 1 + Math.sin(elapsed * 3.2) * 0.05;
-        p.scale.set(s, s, 1);
+      // Live FPS tracker + Auto-Graphics adaptation for mobile 30-60 FPS stability!
+      fpsFrames++;
+      fpsAccum += dt;
+      if (fpsAccum >= 1.0) {
+        const currentFps = Math.round(fpsFrames / fpsAccum);
+        setFpsReadout(currentFps);
+        fpsFrames = 0;
+        fpsAccum = 0;
+        if (graphicsPreset === 'auto') {
+          if (currentFps < 23) {
+            lowFpsStreak++;
+            if (lowFpsStreak >= 3) {
+              lowFpsStreak = 0;
+              setAutoTierOverride((prev) =>
+                prev === 'ultra' ? 'high' : prev === 'high' ? 'medium' : 'low'
+              );
+            }
+          } else {
+            lowFpsStreak = 0;
+          }
+        }
       }
 
-      // Compute movement vector from WASD/Arrows + Mobile Thumbstick
+      // Dynamic Day & Night Cycle
+      const todMode = timeOfDayRef.current;
+      if (todMode === 'auto') {
+        dayClockRef.current = (dayClockRef.current + dt / 180) % 1; // 3-minute smooth full day/night cycle
+      } else if (todMode === 'dawn') {
+        dayClockRef.current = 0.27;
+      } else if (todMode === 'day') {
+        dayClockRef.current = 0.48;
+      } else if (todMode === 'sunset') {
+        dayClockRef.current = 0.735;
+      } else {
+        dayClockRef.current = 0.96;
+      }
+
+      world.updateEnvironment(
+        elapsed,
+        dayClockRef.current,
+        playerPosRef.current.x,
+        playerPosRef.current.z,
+        resolvedGfx.chunkRadius
+      );
+
+      // Compute smooth walk/run movement vector from WASD/Arrows + Responsive Mobile Thumbstick
       let inputX = joyVecRef.current.x;
       let inputZ = joyVecRef.current.z;
       const keys = keysRef.current;
@@ -398,55 +435,88 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
       if (keys.has('KeyD') || keys.has('ArrowRight')) inputX += 1;
 
       const mag = Math.hypot(inputX, inputZ);
-      const moving = mag > 0.08;
+      const moving = mag > 0.06;
+      const isRunning = moving && (sprintToggleRef.current || keys.has('ShiftLeft') || keys.has('ShiftRight') || mag > 0.92);
+
       if (moving) {
-        const nx = inputX / Math.max(1, mag);
-        const nz = inputZ / Math.max(1, mag);
-        // Rotate movement relative to camera yaw
-        const sinY = Math.sin(cameraYawRef.current);
-        const cosY = Math.cos(cameraYawRef.current);
+        const clampedMag = Math.min(1, mag);
+        const nx = (inputX / Math.max(0.001, mag)) * clampedMag;
+        const nz = (inputZ / Math.max(0.001, mag)) * clampedMag;
+
+        const sinY = Math.sin(cameraOrbitRef.current.yaw);
+        const cosY = Math.cos(cameraOrbitRef.current.yaw);
         const worldDx = nx * cosY + nz * sinY;
         const worldDz = -nx * sinY + nz * cosY;
 
-        const speed = 7.4;
-        const nextX = Math.max(-42, Math.min(42, playerPosRef.current.x + worldDx * speed * dt));
-        const nextZ = Math.max(-34, Math.min(38, playerPosRef.current.z + worldDz * speed * dt));
+        const speed = isRunning ? 10.6 : 6.4;
+        const proposedX = playerPosRef.current.x + worldDx * speed * dt;
+        const proposedZ = playerPosRef.current.z + worldDz * speed * dt;
 
-        // Simple AABB building collision so players walk cleanly around storefronts
-        let blocked = false;
-        for (const b of CLOUT_CITY_BUILDINGS) {
-          if (
-            nextX > b.x - b.width / 2 - 0.55 &&
-            nextX < b.x + b.width / 2 + 0.55 &&
-            nextZ > b.z - b.depth / 2 - 0.55 &&
-            nextZ < b.z + b.depth / 2 + 0.55
-          ) {
-            blocked = true;
-            break;
-          }
-        }
-        if (!blocked) {
-          playerPosRef.current.x = nextX;
-          playerPosRef.current.z = nextZ;
-        }
-        playerPosRef.current.rotY = Math.atan2(worldDx, worldDz);
+        // Smooth axis-sliding collision against ALL buildings, fountain, cars, trees & poles!
+        const slid = resolveSlideMovement(
+          playerPosRef.current.x,
+          playerPosRef.current.z,
+          proposedX,
+          proposedZ,
+          0.55,
+          world.colliders
+        );
+        playerPosRef.current.x = slid.x;
+        playerPosRef.current.z = slid.z;
+
+        // Smooth responsive character turning (zero snappy flicker!)
+        const targetRot = Math.atan2(worldDx, worldDz);
+        const deltaAngle = normalizeAngleDelta(playerPosRef.current.rotY, targetRot);
+        playerPosRef.current.rotY += deltaAngle * Math.min(1, dt * 14);
         emoteRef.current = '';
       }
 
-      // Update local avatar transform & shared skeleton animation
+      // Natural Jump Physics & Hard Ground Floor Clamp (NEVER falls through the map!)
+      if (jumpRequestRef.current && playerPosRef.current.grounded) {
+        playerPosRef.current.vy = 7.4;
+        playerPosRef.current.grounded = false;
+      }
+      jumpRequestRef.current = false;
+
+      if (!playerPosRef.current.grounded || playerPosRef.current.y > 0) {
+        playerPosRef.current.vy -= 21.5 * dt;
+        playerPosRef.current.y += playerPosRef.current.vy * dt;
+        if (playerPosRef.current.y <= 0) {
+          playerPosRef.current.y = 0;
+          playerPosRef.current.vy = 0;
+          playerPosRef.current.grounded = true;
+        }
+      }
+      // Safety floor guard
+      if (!Number.isFinite(playerPosRef.current.y) || playerPosRef.current.y < 0) {
+        playerPosRef.current.y = 0;
+        playerPosRef.current.vy = 0;
+        playerPosRef.current.grounded = true;
+      }
+
+      const jumping = !playerPosRef.current.grounded;
+
+      // Update single local avatar transform & skeletal animation (idle / walk / run / jump)
       if (localRigRef.current) {
-        localRigRef.current.root.position.set(playerPosRef.current.x, 0, playerPosRef.current.z);
+        localRigRef.current.root.position.set(
+          playerPosRef.current.x,
+          playerPosRef.current.y,
+          playerPosRef.current.z
+        );
         localRigRef.current.root.rotation.y = playerPosRef.current.rotY;
         animateAvatarRig(localRigRef.current, elapsed, {
           moving,
+          running: isRunning,
+          jumping,
+          verticalVel: playerPosRef.current.vy,
           emote: emoteRef.current,
           speaking: localSpeakingRef.current,
         });
       }
 
-      // Detect walk-in proximity to any store/apartment portal
+      // Detect walk-in proximity to any store/apartment/Clout Records entrance portal
       let closestB: CityBuildingDef | null = null;
-      let closestDist = 3.2;
+      let closestDist = 3.5;
       for (const b of CLOUT_CITY_BUILDINGS) {
         const d = Math.hypot(playerPosRef.current.x - b.doorX, playerPosRef.current.z - b.doorZ);
         if (d < closestDist) {
@@ -460,14 +530,18 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
         setNearbyBuilding(closestB);
       }
 
-      // Smoothly interpolate & animate all multiplayer remote avatars
+      // Smoothly interpolate & animate deduplicated multiplayer remote avatars
       for (const entry of remoteRigsRef.current.values()) {
         const pos = entry.rig.root.position;
-        pos.x += (entry.targetX - pos.x) * Math.min(1, dt * 10);
-        pos.z += (entry.targetZ - pos.z) * Math.min(1, dt * 10);
-        entry.rig.root.rotation.y = entry.targetRotY;
+        pos.x += (entry.targetX - pos.x) * Math.min(1, dt * 12);
+        pos.y += (entry.targetY - pos.y) * Math.min(1, dt * 14);
+        pos.z += (entry.targetZ - pos.z) * Math.min(1, dt * 12);
+        const dAng = normalizeAngleDelta(entry.rig.root.rotation.y, entry.targetRotY);
+        entry.rig.root.rotation.y += dAng * Math.min(1, dt * 12);
         animateAvatarRig(entry.rig, elapsed, {
           moving: entry.moving,
+          running: entry.running,
+          jumping: entry.jumping,
           emote: entry.emote,
           speaking: entry.speaking,
         });
@@ -478,29 +552,67 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
         lastNetSend = elapsed;
         engineRef.current?.sendPlayerState({
           x: playerPosRef.current.x,
-          y: 0,
+          y: playerPosRef.current.y,
           z: playerPosRef.current.z,
           rotY: playerPosRef.current.rotY,
           moving,
+          running: isRunning,
+          jumping,
           emote: emoteRef.current,
         });
       }
 
-      // Smooth 3rd-person follow camera
-      const camDist = 6.4;
-      const desiredCamX = playerPosRef.current.x + Math.sin(cameraYawRef.current) * camDist;
-      const desiredCamZ = playerPosRef.current.z + Math.cos(cameraYawRef.current) * camDist;
-      camera.position.x += (desiredCamX - camera.position.x) * 0.14;
-      camera.position.z += (desiredCamZ - camera.position.z) * 0.14;
-      camera.position.y += (3.6 - camera.position.y) * 0.14;
-      camera.lookAt(playerPosRef.current.x, 1.55, playerPosRef.current.z);
+      // Periodically persist verified safe outdoor coordinates every 10s so refresh restores location safely!
+      if (elapsed - lastSavePosSec > 10 && playerPosRef.current.grounded && cityProfileRef.current) {
+        lastSavePosSec = elapsed;
+        const curProf = cityProfileRef.current;
+        const safeCheck = validateAndResolveSpawn(
+          playerPosRef.current.x,
+          playerPosRef.current.z,
+          playerPosRef.current.rotY,
+          world.colliders
+        );
+        if (!safeCheck.relocated) {
+          void saveCloutCityProfile({
+            ...curProf,
+            lastSafePos: {
+              x: Number(playerPosRef.current.x.toFixed(2)),
+              z: Number(playerPosRef.current.z.toFixed(2)),
+              rotY: Number(playerPosRef.current.rotY.toFixed(2)),
+            },
+          });
+        }
+      }
+
+      // Smooth Collision-Clamped 3rd-Person Orbit Camera (NEVER clips inside walls!)
+      const camDist = 6.2;
+      const pitch = cameraOrbitRef.current.pitch;
+      const horizDist = Math.cos(pitch) * camDist;
+      const desiredCamX = playerPosRef.current.x + Math.sin(cameraOrbitRef.current.yaw) * horizDist;
+      const desiredCamZ = playerPosRef.current.z + Math.cos(cameraOrbitRef.current.yaw) * horizDist;
+      const desiredCamY = playerPosRef.current.y + 1.85 + Math.sin(pitch) * camDist;
+
+      const clampedCam = clampCameraAgainstColliders(
+        playerPosRef.current.x,
+        playerPosRef.current.y + 1.65,
+        playerPosRef.current.z,
+        desiredCamX,
+        desiredCamY,
+        desiredCamZ,
+        world.colliders
+      );
+
+      camera.position.x += (clampedCam.x - camera.position.x) * Math.min(1, dt * 12);
+      camera.position.y += (clampedCam.y - camera.position.y) * Math.min(1, dt * 12);
+      camera.position.z += (clampedCam.z - camera.position.z) * Math.min(1, dt * 12);
+      camera.lookAt(playerPosRef.current.x, playerPosRef.current.y + 1.55, playerPosRef.current.z);
 
       renderer.render(scene, camera);
     };
     animate();
 
     const ro = new ResizeObserver(() => {
-      const nw = container.clientWidth || 800;
+      const nw = container.clientWidth || 840;
       const nh = container.clientHeight || 540;
       camera.aspect = nw / nh;
       camera.updateProjectionMatrix();
@@ -516,60 +628,71 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
         localRigRef.current.dispose();
         localRigRef.current = null;
       }
+      purgeExistingLocalAvatars(scene);
       for (const entry of remoteRigsRef.current.values()) {
         scene.remove(entry.rig.root);
         entry.rig.dispose();
       }
       remoteRigsRef.current.clear();
+      world.dispose();
+      sceneRef.current = null;
       renderer.dispose();
     };
-  }, [Boolean(cityProfile), insideCloutRecords]);
+  }, [Boolean(cityProfile), insideCloutRecords, resolvedGfx]);
 
-  // Hot-swap local 3D avatar mesh whenever customization/outfit changes (loads ONLY equipped items!)
+  // Hot-swap single local 3D avatar mesh whenever customization/outfit changes (strictly purges old mesh first!)
   useEffect(() => {
     const scene = sceneRef.current;
-    if (!scene || !cityProfile) return;
+    if (!scene || !cityProfile || insideCloutRecords) return;
     if (localRigRef.current) {
       scene.remove(localRigRef.current.root);
       localRigRef.current.dispose();
+      localRigRef.current = null;
     }
+    purgeExistingLocalAvatars(scene);
+
     const nextRig = buildArticulatedAvatar(cityProfile.avatarConfig, {
       displayName: currentProfile?.displayName || 'You',
       level: currentProfile?.level || 1,
       showNameplate: true,
       lowDetail: false,
     });
-    nextRig.root.position.set(playerPosRef.current.x, 0, playerPosRef.current.z);
+    nextRig.root.userData.entityType = 'local_player';
+    nextRig.root.position.set(playerPosRef.current.x, playerPosRef.current.y, playerPosRef.current.z);
     nextRig.root.rotation.y = playerPosRef.current.rotY;
     scene.add(nextRig.root);
     localRigRef.current = nextRig;
 
-    // Broadcast updated outfit immediately to other players!
+    // Broadcast updated outfit immediately to multiplayer peers!
     engineRef.current?.sendPlayerState({
       x: playerPosRef.current.x,
-      y: 0,
+      y: playerPosRef.current.y,
       z: playerPosRef.current.z,
       rotY: playerPosRef.current.rotY,
       moving: false,
       emote: emoteRef.current,
       avatarConfig: cityProfile.avatarConfig,
     });
-  }, [cityProfile?.avatarConfig, currentProfile?.displayName, currentProfile?.level]);
+  }, [cityProfile?.avatarConfig, currentProfile?.displayName, currentProfile?.level, insideCloutRecords]);
 
-  // Sync deduplicated remote multiplayer avatars + LOD switching
+  // Sync deduplicated remote multiplayer avatars + distance LOD switching (NEVER spawns local user!)
   useEffect(() => {
     const scene = sceneRef.current;
-    if (!scene) return;
+    if (!scene || insideCloutRecords) return;
+    const myCleanUid = String(currentUserId || '').trim();
     const voiceSpeakMap = new Map(voicePeers.map((v) => [v.uid, v.speaking]));
     const activeUids = new Set<string>();
 
     for (const p of remotePlayers) {
-      activeUids.add(p.uid);
+      const uid = String(p.uid || '').trim();
+      if (!uid || uid === myCleanUid) continue; // Strict anti-duplicate guard!
+      activeUids.add(uid);
+
       const dist = Math.hypot(p.x - playerPosRef.current.x, p.z - playerPosRef.current.z);
-      const lowDetail = dist > 28;
+      const lowDetail = dist > 26 || resolvedGfx.tier === 'low';
       const hash = JSON.stringify(p.avatarConfig || {});
-      const speaking = Boolean(voiceSpeakMap.get(p.uid) || p.speaking);
-      const existing = remoteRigsRef.current.get(p.uid);
+      const speaking = Boolean(voiceSpeakMap.get(uid) || p.speaking);
+      const existing = remoteRigsRef.current.get(uid);
 
       if (!existing || existing.configHash !== hash || existing.lowDetail !== lowDetail) {
         if (existing) {
@@ -582,25 +705,32 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
           showNameplate: true,
           lowDetail,
         });
-        rig.root.position.set(p.x, 0, p.z);
+        rig.root.userData.entityType = 'remote_player';
+        rig.root.position.set(p.x, Math.max(0, p.y || 0), p.z);
         rig.root.rotation.y = p.rotY;
         scene.add(rig.root);
-        remoteRigsRef.current.set(p.uid, {
+        remoteRigsRef.current.set(uid, {
           rig,
           configHash: hash,
           lowDetail,
           targetX: p.x,
+          targetY: Math.max(0, p.y || 0),
           targetZ: p.z,
           targetRotY: p.rotY,
           moving: p.moving,
+          running: Boolean(p.running),
+          jumping: Boolean(p.jumping),
           emote: p.emote,
           speaking,
         });
       } else {
         existing.targetX = p.x;
+        existing.targetY = Math.max(0, p.y || 0);
         existing.targetZ = p.z;
         existing.targetRotY = p.rotY;
         existing.moving = p.moving;
+        existing.running = Boolean(p.running);
+        existing.jumping = Boolean(p.jumping);
         existing.emote = p.emote;
         existing.speaking = speaking;
       }
@@ -613,18 +743,27 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
         remoteRigsRef.current.delete(uid);
       }
     }
-  }, [remotePlayers, voicePeers]);
+  }, [remotePlayers, voicePeers, currentUserId, insideCloutRecords, resolvedGfx.tier]);
 
-  // Keyboard controls (WASD/Arrows + Spacebar Push-to-Talk + E to enter store)
+  // Keyboard controls (WASD/Arrows + Shift Run + Space/J Jump + V/Space PTT + E Enter Building)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       keysRef.current.add(e.code);
-      if (e.code === 'Space' && voiceMode === 'push_to_talk') {
-        e.preventDefault();
-        setPttHeld(true);
-        engineRef.current?.setPushToTalkPressed(true);
+
+      if (e.code === 'Space') {
+        if (voiceMode === 'push_to_talk') {
+          e.preventDefault();
+          setPttHeld(true);
+          engineRef.current?.setPushToTalkPressed(true);
+        } else if (!activeBuilding && !showStudio && !insideCloutRecords) {
+          e.preventDefault();
+          jumpRequestRef.current = true;
+        }
+      }
+      if (e.code === 'KeyJ' && !activeBuilding && !showStudio && !insideCloutRecords) {
+        jumpRequestRef.current = true;
       }
       if (e.code === 'KeyE' && nearbyBuilding && !activeBuilding && !showStudio && !insideCloutRecords) {
         if (nearbyBuilding.id === 'clout_records') {
@@ -649,12 +788,70 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
     };
   }, [voiceMode, nearbyBuilding, activeBuilding, showStudio, insideCloutRecords]);
 
-  // ================== ACTIONS: PURCHASES, OUTFITS, VOICE SAFETY ==================
+  // ================== ACTIONS: UNSTUCK, BUILDING EXIT, PURCHASES, OUTFITS, VOICE ==================
+
+  const handleUnstuckTeleport = () => {
+    const safe = validateAndResolveSpawn(undefined, undefined, Math.PI, collidersRef.current);
+    playerPosRef.current.x = safe.x;
+    playerPosRef.current.y = 0;
+    playerPosRef.current.z = safe.z;
+    playerPosRef.current.rotY = safe.rotY;
+    playerPosRef.current.vy = 0;
+    playerPosRef.current.grounded = true;
+    onNotify(`Teleported safely to ${safe.label}!`);
+  };
+
+  const placePlayerOutsideBuilding = (building: CityBuildingDef | null) => {
+    if (!building) return;
+    const exit = resolveBuildingExitSpawn(building, collidersRef.current);
+    playerPosRef.current.x = exit.x;
+    playerPosRef.current.y = 0;
+    playerPosRef.current.z = exit.z;
+    playerPosRef.current.rotY = exit.rotY;
+    playerPosRef.current.vy = 0;
+    playerPosRef.current.grounded = true;
+    // Rotate camera behind player facing outward from the door!
+    cameraOrbitRef.current.yaw = exit.rotY + Math.PI;
+  };
+
+  const handleCloseBuildingModal = () => {
+    const exiting = activeBuilding;
+    setActiveBuilding(null);
+    if (exiting) {
+      placePlayerOutsideBuilding(exiting);
+    }
+  };
+
+  const handleExitCloutRecords3D = () => {
+    const recordsBldg = CLOUT_CITY_BUILDINGS.find((b) => b.id === 'clout_records') || null;
+    if (recordsBldg) {
+      const exit = resolveBuildingExitSpawn(recordsBldg, collidersRef.current);
+      playerPosRef.current.x = exit.x;
+      playerPosRef.current.y = 0;
+      playerPosRef.current.z = exit.z;
+      playerPosRef.current.rotY = exit.rotY;
+      playerPosRef.current.vy = 0;
+      playerPosRef.current.grounded = true;
+      cameraOrbitRef.current.yaw = exit.rotY + Math.PI;
+    }
+    setInsideCloutRecords(false);
+  };
+
+  const handleChangeGraphicsPreset = (nextPreset: GraphicsQualityPreset) => {
+    setGraphicsPreset(nextPreset);
+    if (nextPreset === 'auto') {
+      setAutoTierOverride(detectDeviceGraphicsTier());
+    }
+    if (cityProfileRef.current) {
+      void persistProfile({ ...cityProfileRef.current, graphicsQuality: nextPreset });
+    }
+  };
 
   const handleSaveCharacterStudio = async (nextConfig: AvatarConfig) => {
-    if (!cityProfile) return;
+    const cur = cityProfileRef.current;
+    if (!cur) return;
     await persistProfile({
-      ...cityProfile,
+      ...cur,
       hasCreatedCharacter: true,
       avatarConfig: nextConfig,
     });
@@ -663,9 +860,10 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
   };
 
   const handleEquipConfig = async (nextConfig: AvatarConfig) => {
-    if (!cityProfile) return;
-    await persistProfile({ ...cityProfile, avatarConfig: nextConfig });
-    onNotify('Look updated!');
+    const cur = cityProfileRef.current;
+    if (!cur) return;
+    await persistProfile({ ...cur, avatarConfig: nextConfig });
+    onNotify('Equipped & saved to your character!');
   };
 
   const handlePurchaseItem = async (
@@ -674,25 +872,38 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
     label: string,
     applyFn: (c: AvatarConfig) => AvatarConfig
   ) => {
-    if (!cityProfile) return;
-    if (cityProfile.cloutCoins < priceCoins) {
+    const cur = cityProfileRef.current;
+    if (!cur) return;
+    if (cur.ownedItems.includes(itemId)) {
+      const nextConfig = applyFn(cur.avatarConfig);
+      await persistProfile({ ...cur, avatarConfig: nextConfig });
+      onNotify(`Equipped "${label}" from your inventory!`);
+      return;
+    }
+    if (cur.cloutCoins < priceCoins) {
       onNotify(`Need ${priceCoins} CloutCoins to buy "${label}". Earn free CloutCoins via daily challenges & streaks!`, true);
       return;
     }
     try {
-      // Server-side validation of cosmetic purchase (zero pay-to-win)
-      await apiRequest('/api/clout-city/purchase', {
+      const res = await apiRequest<{ newBalance?: number; ownedItems?: string[] }>('/api/clout-city/purchase', {
         method: 'POST',
-        body: { itemId, priceCoins, currentBalance: cityProfile.cloutCoins },
+        body: { itemId, priceCoins, currentBalance: cur.cloutCoins },
       });
-      const nextConfig = applyFn(cityProfile.avatarConfig);
+      const latest = cityProfileRef.current || cur;
+      const nextConfig = applyFn(latest.avatarConfig);
+      const nextBalance = Number.isFinite(Number(res.newBalance))
+        ? Math.max(0, Number(res.newBalance))
+        : Math.max(0, latest.cloutCoins - priceCoins);
+      const nextOwned = Array.from(
+        new Set([...latest.ownedItems, ...(Array.isArray(res.ownedItems) ? res.ownedItems : []), itemId])
+      );
       await persistProfile({
-        ...cityProfile,
-        cloutCoins: Math.max(0, cityProfile.cloutCoins - priceCoins),
-        ownedItems: Array.from(new Set([...cityProfile.ownedItems, itemId])),
+        ...latest,
+        cloutCoins: nextBalance,
+        ownedItems: nextOwned,
         avatarConfig: nextConfig,
       });
-      onNotify(`Purchased & equipped "${label}" for ${priceCoins} CloutCoins!`);
+      onNotify(`Purchased & equipped "${label}" for ${priceCoins} CloutCoins! Added to Wardrobe Inventory.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Purchase failed.', true);
     }
@@ -703,18 +914,20 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
     label: string,
     applyFn: (c: AvatarConfig) => AvatarConfig
   ) => {
-    if (!cityProfile) return;
-    const nextConfig = applyFn(cityProfile.avatarConfig);
+    const cur = cityProfileRef.current;
+    if (!cur) return;
+    const nextConfig = applyFn(cur.avatarConfig);
     await persistProfile({
-      ...cityProfile,
-      ownedItems: Array.from(new Set([...cityProfile.ownedItems, itemId])),
+      ...cur,
+      ownedItems: Array.from(new Set([...cur.ownedItems, itemId])),
       avatarConfig: nextConfig,
     });
     onNotify(`Unlocked & equipped "${label}" via voluntary cosmetic reward!`);
   };
 
   const handleSaveOutfit = async (name: string, cfg: AvatarConfig) => {
-    if (!cityProfile) return;
+    const cur = cityProfileRef.current;
+    if (!cur) return;
     const outfit = {
       id: `fit_${Date.now()}`,
       name,
@@ -724,32 +937,34 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
       createdAt: new Date().toISOString(),
     };
     await persistProfile({
-      ...cityProfile,
-      savedOutfits: [outfit, ...cityProfile.savedOutfits].slice(0, 20),
+      ...cur,
+      savedOutfits: [outfit, ...cur.savedOutfits].slice(0, 20),
     });
     onNotify(`Saved outfit "${name}" to your Apartment Wardrobe!`);
   };
 
   const handleDeleteOutfit = async (outfitId: string) => {
-    if (!cityProfile) return;
+    const cur = cityProfileRef.current;
+    if (!cur) return;
     await persistProfile({
-      ...cityProfile,
-      savedOutfits: cityProfile.savedOutfits.filter((o) => o.id !== outfitId),
+      ...cur,
+      savedOutfits: cur.savedOutfits.filter((o) => o.id !== outfitId),
     });
     onNotify('Saved outfit removed.');
   };
 
   const handleActivateVoice = async (mode: 'push_to_talk' | 'open_mic') => {
-    if (!cityProfile) return;
-    if (!cityProfile.ageConfirmed) {
+    const cur = cityProfileRef.current;
+    if (!cur) return;
+    if (!cur.ageConfirmed) {
       setShowVoiceConsentModal(true);
       return;
     }
     const ok = await engineRef.current?.enableVoice(mode);
     if (ok) {
       setVoiceMode(mode);
-      if (!cityProfile.voiceOptIn) {
-        await persistProfile({ ...cityProfile, voiceOptIn: true });
+      if (!cur.voiceOptIn) {
+        await persistProfile({ ...cur, voiceOptIn: true });
       }
       onNotify(
         mode === 'push_to_talk'
@@ -760,9 +975,10 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
   };
 
   const handleConfirmVoiceSafety = async () => {
-    if (!cityProfile || !ageCheckbox) return;
+    const cur = cityProfileRef.current;
+    if (!cur || !ageCheckbox) return;
     setShowVoiceConsentModal(false);
-    await persistProfile({ ...cityProfile, ageConfirmed: true, voiceOptIn: true });
+    await persistProfile({ ...cur, ageConfirmed: true, voiceOptIn: true });
     const ok = await engineRef.current?.enableVoice('push_to_talk');
     if (ok) {
       setVoiceMode('push_to_talk');
@@ -771,16 +987,22 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
   };
 
   const handleBlockPlayer = async (uid: string, name: string) => {
-    if (!cityProfile) return;
-    const nextBlocked = Array.from(new Set([...cityProfile.blockedUids, uid]));
-    await persistProfile({ ...cityProfile, blockedUids: nextBlocked });
+    const cur = cityProfileRef.current;
+    if (!cur) return;
+    const nextBlocked = Array.from(new Set([...cur.blockedUids, uid]));
+    await persistProfile({ ...cur, blockedUids: nextBlocked });
     engineRef.current?.setBlockedUids(nextBlocked);
     onNotify(`Blocked ${name}. They can no longer hear you or call you.`);
   };
 
   const fastTravelTo = (b: CityBuildingDef) => {
-    playerPosRef.current.x = b.doorX;
-    playerPosRef.current.z = b.doorZ;
+    const exit = resolveBuildingExitSpawn(b, collidersRef.current);
+    playerPosRef.current.x = exit.x;
+    playerPosRef.current.y = 0;
+    playerPosRef.current.z = exit.z;
+    playerPosRef.current.rotY = exit.rotY + Math.PI;
+    playerPosRef.current.vy = 0;
+    playerPosRef.current.grounded = true;
     setShowCityMap(false);
     setNearbyBuilding(b);
     if (b.id === 'clout_records') {
@@ -795,9 +1017,10 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
       <section className="cq-empty">
         <Sparkles size={38} color="#f5c542" />
         <h1 className="cq-h1" style={{ fontSize: '1.55rem' }}>Welcome to Clout City 3D</h1>
-        <p style={{ color: 'var(--text-secondary)', maxWidth: 480 }}>
-          Sign in with Google to create your realistic 3D character ({CATALOG_STATS.totalHairVariations} hairstyles,{' '}
-          {CATALOG_STATS.totalClothingVariations.toLocaleString()} clothing &amp; accessory items), explore 8 walk-in stores, record music inside <strong>Clout Records AI Studio</strong>, and talk with nearby players using real-time 3D spatial voice chat.
+        <p style={{ color: 'var(--text-secondary)', maxWidth: 500 }}>
+          Sign in with Google to explore our upgraded realistic coastal metropolis ({CATALOG_STATS.totalHairVariations} hairstyles,{' '}
+          {CATALOG_STATS.totalClothingVariations.toLocaleString()} clothing &amp; accessory items), record hit tracks inside{' '}
+          <strong>Clout Records AI Studio</strong>, and hang out with friends using real-time 3D spatial voice chat.
         </p>
         <button className="btn-glow" onClick={onSignIn}>
           <LogIn size={16} /> Sign in with Google to Enter Clout City
@@ -809,7 +1032,7 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
   if (loadingProfile || !cityProfile) {
     return (
       <section className="cq-card" style={{ padding: 32, textAlign: 'center', color: 'var(--text-secondary)' }}>
-        Loading your Clout City character &amp; wardrobe...
+        Loading your Clout City character, inventory &amp; coastal skyline...
       </section>
     );
   }
@@ -820,7 +1043,7 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
         avatarConfig={cityProfile.avatarConfig}
         displayName={currentProfile?.displayName || 'You'}
         level={currentProfile?.level || 1}
-        onExitToCity={() => setInsideCloutRecords(false)}
+        onExitToCity={handleExitCloutRecords3D}
         onOpenStudioInterface={(section) => {
           if (onOpenCloutRecords) {
             onOpenCloutRecords(section);
@@ -848,41 +1071,44 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
         className="cq-card"
         style={{
           padding: '10px 14px',
-          marginBottom: 12,
+          marginBottom: 10,
           display: 'flex',
           flexWrap: 'wrap',
           justifyContent: 'space-between',
           alignItems: 'center',
-          gap: 10,
+          gap: 8,
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <span className="cq-pill purple">CLOUT CITY 3D</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+          <span className="cq-pill purple">CLOUT CITY HD</span>
           <span className={`cq-pill ${netStatus === 'connected' ? 'blue' : 'muted'}`}>
             <Radio size={12} /> {netStatus === 'connected' ? `${remotePlayers.length + 1} Online` : 'Connecting...'}
           </span>
           <span className="cq-pill gold">
             <Coins size={12} /> {cityProfile.cloutCoins.toLocaleString()} CC
           </span>
+          <span className="cq-pill muted" style={{ fontSize: '0.68rem' }}>
+            {resolvedGfx.tier.toUpperCase()} • {fpsReadout} FPS
+          </span>
         </div>
 
-        <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
           <button
             type="button"
             id="city-enter-clout-records-btn"
             className="btn-gold"
-            style={{ padding: '6px 11px', fontSize: '0.76rem' }}
+            style={{ padding: '7px 11px', fontSize: '0.76rem' }}
             onClick={() => setInsideCloutRecords(true)}
           >
             <Disc3 size={14} /> Clout Records
           </button>
-          <button type="button" className="btn-ghost" style={{ padding: '6px 10px', fontSize: '0.76rem' }} onClick={() => setShowCityMap((v) => !v)}>
-            <MapPin size={14} color="#00e5ff" /> Stores &amp; Map
+          <button type="button" className="btn-ghost" style={{ padding: '7px 10px', fontSize: '0.76rem' }} onClick={() => setShowCityMap((v) => !v)}>
+            <MapPin size={14} color="#00e5ff" /> Map
           </button>
           <button
             type="button"
             className="btn-ghost"
-            style={{ padding: '6px 10px', fontSize: '0.76rem' }}
+            style={{ padding: '7px 10px', fontSize: '0.76rem' }}
             onClick={() => {
               const apt = CLOUT_CITY_BUILDINGS.find((b) => b.id === 'apartment');
               if (apt) setActiveBuilding(apt);
@@ -890,14 +1116,33 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
           >
             <Home size={14} color="#a855f7" /> Wardrobe
           </button>
-          <button type="button" className="btn-ghost" style={{ padding: '6px 10px', fontSize: '0.76rem' }} onClick={() => setShowStudio(true)}>
-            <Sparkles size={14} color="#f5c542" /> Studio
+          <button type="button" className="btn-ghost" style={{ padding: '7px 10px', fontSize: '0.76rem' }} onClick={() => setShowStudio(true)}>
+            <Sparkles size={14} color="#f5c542" /> Avatar
+          </button>
+          <button
+            type="button"
+            id="city-unstuck-btn"
+            className="btn-ghost"
+            style={{ padding: '7px 10px', fontSize: '0.76rem' }}
+            title="Teleport to nearest safe outdoor sidewalk"
+            onClick={handleUnstuckTeleport}
+          >
+            <LifeBuoy size={14} color="#22c55e" /> Unstuck
+          </button>
+          <button
+            type="button"
+            id="city-graphics-btn"
+            className={showGraphicsBar ? 'btn-glow' : 'btn-ghost'}
+            style={{ padding: '7px 10px', fontSize: '0.76rem' }}
+            onClick={() => setShowGraphicsBar((v) => !v)}
+          >
+            <SlidersHorizontal size={14} /> GFX &amp; Sky
           </button>
           <button
             type="button"
             id="city-voice-btn"
             className={voiceMode !== 'off' ? 'btn-glow' : 'btn-gold'}
-            style={{ padding: '6px 11px', fontSize: '0.76rem' }}
+            style={{ padding: '7px 11px', fontSize: '0.76rem' }}
             onClick={() => {
               if (voiceMode === 'off' && !cityProfile.ageConfirmed) {
                 setShowVoiceConsentModal(true);
@@ -911,6 +1156,62 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Graphics Quality (Auto / Low / Medium / High / Ultra) & Day/Night Sky Control Bar */}
+      {showGraphicsBar && (
+        <div
+          className="cq-card"
+          style={{
+            padding: 12,
+            marginBottom: 10,
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: 14,
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+            <span style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-secondary)', marginRight: 4 }}>
+              Graphics Quality:
+            </span>
+            {(['auto', 'low', 'medium', 'high', 'ultra'] as GraphicsQualityPreset[]).map((q) => (
+              <button
+                key={q}
+                type="button"
+                className={`cq-chip ${graphicsPreset === q ? 'active' : ''}`}
+                style={{ fontSize: '0.72rem', padding: '5px 10px' }}
+                onClick={() => handleChangeGraphicsPreset(q)}
+              >
+                {q === 'auto' ? `Auto (${autoTierOverride.toUpperCase()})` : q.toUpperCase()}
+              </button>
+            ))}
+          </div>
+
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+            <span style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-secondary)', marginRight: 4 }}>
+              Time of Day:
+            </span>
+            {([
+              { id: 'sunset', label: 'Sunset', icon: <Sunset size={12} /> },
+              { id: 'day', label: 'Day', icon: <Sun size={12} /> },
+              { id: 'night', label: 'Night', icon: <Moon size={12} /> },
+              { id: 'dawn', label: 'Dawn', icon: <Sun size={12} /> },
+              { id: 'auto', label: 'Live Cycle', icon: <Sparkles size={12} /> },
+            ] as const).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                className={`cq-chip ${timeOfDayMode === t.id ? 'active' : ''}`}
+                style={{ fontSize: '0.72rem', padding: '5px 10px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                onClick={() => setTimeOfDayMode(t.id)}
+              >
+                {t.icon} {t.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Incoming Friend Voice Call Banner */}
       {incomingCall && (
@@ -950,54 +1251,69 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
         </div>
       )}
 
-      {/* 3D Interactive Canvas Container */}
+      {/* 3D Interactive Canvas Container (Mobile Zoom & Scroll Locked!) */}
       <div
         style={{
           position: 'relative',
           width: '100%',
-          height: '66vh',
-          minHeight: 440,
+          height: '68vh',
+          minHeight: 450,
           borderRadius: 18,
           overflow: 'hidden',
-          border: '1px solid rgba(168, 85, 247, 0.4)',
-          background: '#060612',
+          border: '1px solid rgba(168, 85, 247, 0.45)',
+          background: '#121024',
+          touchAction: 'none',
+          overscrollBehavior: 'none',
+          userSelect: 'none',
+          WebkitUserSelect: 'none',
         }}
       >
         <div
           ref={canvasMountRef}
           onPointerDown={(e) => {
-            orbitDragRef.current = { active: true, lastX: e.clientX };
+            if (orbitDragRef.current.active) return;
+            orbitDragRef.current = { active: true, pointerId: e.pointerId, lastX: e.clientX, lastY: e.clientY };
+            e.currentTarget.setPointerCapture?.(e.pointerId);
           }}
           onPointerMove={(e) => {
-            if (!orbitDragRef.current.active) return;
+            if (!orbitDragRef.current.active || orbitDragRef.current.pointerId !== e.pointerId) return;
             const dx = e.clientX - orbitDragRef.current.lastX;
+            const dy = e.clientY - orbitDragRef.current.lastY;
             orbitDragRef.current.lastX = e.clientX;
-            cameraYawRef.current -= dx * 0.008;
+            orbitDragRef.current.lastY = e.clientY;
+            cameraOrbitRef.current.yaw -= dx * 0.0075;
+            cameraOrbitRef.current.pitch = Math.max(0.06, Math.min(0.62, cameraOrbitRef.current.pitch + dy * 0.0045));
           }}
-          onPointerUp={() => {
-            orbitDragRef.current.active = false;
+          onPointerUp={(e) => {
+            if (orbitDragRef.current.pointerId === e.pointerId) {
+              orbitDragRef.current.active = false;
+              orbitDragRef.current.pointerId = -1;
+            }
           }}
           onPointerCancel={() => {
             orbitDragRef.current.active = false;
+            orbitDragRef.current.pointerId = -1;
           }}
           style={{ width: '100%', height: '100%', touchAction: 'none', cursor: 'grab' }}
         />
 
-        {/* Walk-In Store Prompt (Appears automatically at any store door!) */}
+        {/* Walk-In Store / Clout Records Prompt */}
         {nearbyBuilding && !activeBuilding && (
           <div
             style={{
               position: 'absolute',
-              top: 16,
+              top: 46,
               left: '50%',
               transform: 'translateX(-50%)',
               zIndex: 15,
+              width: 'max-content',
+              maxWidth: '90%',
             }}
           >
             <button
               type="button"
               className="btn-gold"
-              style={{ boxShadow: '0 0 28px rgba(245, 197, 66, 0.55)', padding: '10px 18px' }}
+              style={{ boxShadow: '0 0 28px rgba(245, 197, 66, 0.58)', padding: '11px 18px', fontSize: '0.86rem' }}
               onClick={() => {
                 if (nearbyBuilding.id === 'clout_records') {
                   setInsideCloutRecords(true);
@@ -1006,7 +1322,8 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
                 }
               }}
             >
-              {nearbyBuilding.id === 'clout_records' ? <Disc3 size={16} /> : <ShoppingBag size={16} />} Enter {nearbyBuilding.name} (E)
+              {nearbyBuilding.id === 'clout_records' ? <Disc3 size={17} /> : <ShoppingBag size={17} />}
+              Enter {nearbyBuilding.name} (E)
             </button>
           </div>
         )}
@@ -1045,44 +1362,52 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
           </div>
         )}
 
-        {/* Mobile Virtual Thumbstick (Bottom Left) */}
+        {/* Responsive Mobile Virtual Thumbstick (Bottom Left — Large Ergonomic Touch Target) */}
         <div
           aria-label="Movement thumbstick"
           onPointerDown={(e) => {
             e.stopPropagation();
             const rect = e.currentTarget.getBoundingClientRect();
-            thumbRef.current = { active: true, cx: rect.left + rect.width / 2, cy: rect.top + rect.height / 2 };
+            const cx = rect.left + rect.width / 2;
+            const cy = rect.top + rect.height / 2;
+            thumbRef.current = { active: true, pointerId: e.pointerId, cx, cy };
             e.currentTarget.setPointerCapture?.(e.pointerId);
           }}
           onPointerMove={(e) => {
-            if (!thumbRef.current.active) return;
+            if (!thumbRef.current.active || thumbRef.current.pointerId !== e.pointerId) return;
             e.stopPropagation();
-            const dx = (e.clientX - thumbRef.current.cx) / 42;
-            const dy = (e.clientY - thumbRef.current.cy) / 42;
+            const maxR = 44;
+            const dx = (e.clientX - thumbRef.current.cx) / maxR;
+            const dy = (e.clientY - thumbRef.current.cy) / maxR;
             const len = Math.hypot(dx, dy);
-            joyVecRef.current = {
-              x: len > 1 ? dx / len : dx,
-              z: len > 1 ? dy / len : dy,
-            };
+            const nx = len > 1 ? dx / len : dx;
+            const ny = len > 1 ? dy / len : dy;
+            joyVecRef.current = { x: nx, z: ny };
+            setThumbVisual({ x: nx * 28, y: ny * 28 });
           }}
           onPointerUp={(e) => {
+            if (thumbRef.current.pointerId !== e.pointerId) return;
             e.stopPropagation();
             thumbRef.current.active = false;
+            thumbRef.current.pointerId = -1;
             joyVecRef.current = { x: 0, z: 0 };
+            setThumbVisual({ x: 0, y: 0 });
           }}
           onPointerCancel={() => {
             thumbRef.current.active = false;
+            thumbRef.current.pointerId = -1;
             joyVecRef.current = { x: 0, z: 0 };
+            setThumbVisual({ x: 0, y: 0 });
           }}
           style={{
             position: 'absolute',
             left: 16,
             bottom: 16,
-            width: 96,
-            height: 96,
+            width: 112,
+            height: 112,
             borderRadius: '50%',
-            background: 'rgba(12, 12, 26, 0.62)',
-            border: '2px solid rgba(168, 85, 247, 0.55)',
+            background: 'rgba(10, 12, 24, 0.56)',
+            border: '2px solid rgba(0, 229, 255, 0.55)',
             display: 'grid',
             placeItems: 'center',
             touchAction: 'none',
@@ -1090,85 +1415,138 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
             zIndex: 14,
           }}
         >
-          <div style={{ width: 38, height: 38, borderRadius: '50%', background: 'rgba(0, 229, 255, 0.35)', border: '1px solid #00e5ff', fontSize: '0.62rem', display: 'grid', placeItems: 'center', fontWeight: 800, color: '#fff' }}>
+          <div
+            style={{
+              width: 46,
+              height: 46,
+              borderRadius: '50%',
+              background: 'rgba(0, 229, 255, 0.42)',
+              border: '2px solid #00e5ff',
+              fontSize: '0.64rem',
+              display: 'grid',
+              placeItems: 'center',
+              fontWeight: 800,
+              color: '#fff',
+              transform: `translate(${thumbVisual.x}px, ${thumbVisual.y}px)`,
+              pointerEvents: 'none',
+            }}
+          >
             MOVE
           </div>
         </div>
 
-        {/* Bottom-Right Emotes & Push-To-Talk Hold Button */}
-        <div style={{ position: 'absolute', right: 16, bottom: 16, display: 'flex', gap: 8, alignItems: 'center', zIndex: 14 }}>
-          <button
-            type="button"
-            className="btn-ghost"
-            style={{ padding: '9px 11px', background: 'rgba(8,8,18,0.82)' }}
-            title="Wave Emote"
-            onClick={() => {
-              emoteRef.current = emoteRef.current === 'wave' ? '' : 'wave';
-            }}
-          >
-            <Hand size={16} color="#00e5ff" />
-          </button>
-          <button
-            type="button"
-            className="btn-ghost"
-            style={{ padding: '9px 11px', background: 'rgba(8,8,18,0.82)' }}
-            title="Hype Emote"
-            onClick={() => {
-              emoteRef.current = emoteRef.current === 'hype' ? '' : 'hype';
-            }}
-          >
-            <Zap size={16} color="#f5c542" />
-          </button>
-
-          {voiceMode === 'push_to_talk' ? (
+        {/* Bottom-Right Mobile-Friendly Action Pad (Run, Jump, Emotes, Voice PTT) */}
+        <div style={{ position: 'absolute', right: 14, bottom: 16, display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-end', zIndex: 14 }}>
+          <div style={{ display: 'flex', gap: 8 }}>
             <button
               type="button"
-              className={pttHeld ? 'btn-gold' : 'btn-glow'}
-              style={{ padding: '12px 16px', userSelect: 'none', touchAction: 'none' }}
+              className={sprintToggle ? 'btn-gold' : 'btn-ghost'}
+              style={{ minWidth: 48, minHeight: 44, padding: '8px 12px', background: sprintToggle ? undefined : 'rgba(8,8,18,0.82)', fontSize: '0.76rem' }}
+              title="Toggle Sprint / Run (Shift)"
+              onClick={() => setSprintToggle((v) => !v)}
+            >
+              <Footprints size={16} /> {sprintToggle ? 'RUN' : 'Walk'}
+            </button>
+            <button
+              type="button"
+              className="btn-glow"
+              style={{ minWidth: 48, minHeight: 44, padding: '8px 13px', fontSize: '0.76rem' }}
+              title="Jump (Space)"
               onPointerDown={(e) => {
                 e.stopPropagation();
-                setPttHeld(true);
-                engineRef.current?.setPushToTalkPressed(true);
-              }}
-              onPointerUp={(e) => {
-                e.stopPropagation();
-                setPttHeld(false);
-                engineRef.current?.setPushToTalkPressed(false);
-              }}
-              onPointerLeave={() => {
-                setPttHeld(false);
-                engineRef.current?.setPushToTalkPressed(false);
+                jumpRequestRef.current = true;
               }}
             >
-              <Mic size={16} /> {pttHeld ? 'Speaking...' : 'Hold to Talk'}
+              <ArrowUp size={16} /> Jump
             </button>
-          ) : voiceMode === 'open_mic' ? (
-            <button
-              type="button"
-              className="btn-gold"
-              style={{ padding: '10px 14px' }}
-              onClick={() => {
-                engineRef.current?.setVoiceMode('push_to_talk');
-                setVoiceMode('push_to_talk');
-              }}
-            >
-              <Mic size={16} /> Open Mic {localSpeaking ? '• LIVE' : ''}
-            </button>
-          ) : (
+          </div>
+
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
             <button
               type="button"
               className="btn-ghost"
-              style={{ padding: '10px 14px', background: 'rgba(8,8,18,0.82)' }}
-              onClick={() => setShowVoiceConsentModal(true)}
+              style={{ minWidth: 44, minHeight: 44, padding: '9px 11px', background: 'rgba(8,8,18,0.82)' }}
+              title="Wave Emote"
+              onClick={() => {
+                emoteRef.current = emoteRef.current === 'wave' ? '' : 'wave';
+              }}
             >
-              <MicOff size={15} /> Join Voice
+              <Hand size={16} color="#00e5ff" />
             </button>
-          )}
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ minWidth: 44, minHeight: 44, padding: '9px 11px', background: 'rgba(8,8,18,0.82)' }}
+              title="Hype Emote"
+              onClick={() => {
+                emoteRef.current = emoteRef.current === 'hype' ? '' : 'hype';
+              }}
+            >
+              <Zap size={16} color="#f5c542" />
+            </button>
+
+            {voiceMode === 'push_to_talk' ? (
+              <button
+                type="button"
+                className={pttHeld ? 'btn-gold' : 'btn-glow'}
+                style={{ minHeight: 44, padding: '10px 15px', userSelect: 'none', touchAction: 'none' }}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  setPttHeld(true);
+                  engineRef.current?.setPushToTalkPressed(true);
+                }}
+                onPointerUp={(e) => {
+                  e.stopPropagation();
+                  setPttHeld(false);
+                  engineRef.current?.setPushToTalkPressed(false);
+                }}
+                onPointerLeave={() => {
+                  setPttHeld(false);
+                  engineRef.current?.setPushToTalkPressed(false);
+                }}
+              >
+                <Mic size={16} /> {pttHeld ? 'Speaking...' : 'Hold to Talk'}
+              </button>
+            ) : voiceMode === 'open_mic' ? (
+              <button
+                type="button"
+                className="btn-gold"
+                style={{ minHeight: 44, padding: '10px 14px' }}
+                onClick={() => {
+                  engineRef.current?.setVoiceMode('push_to_talk');
+                  setVoiceMode('push_to_talk');
+                }}
+              >
+                <Mic size={16} /> Open Mic {localSpeaking ? '• LIVE' : ''}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn-ghost"
+                style={{ minHeight: 44, padding: '10px 14px', background: 'rgba(8,8,18,0.82)' }}
+                onClick={() => setShowVoiceConsentModal(true)}
+              >
+                <MicOff size={15} /> Voice
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Controls Hint Top-Left */}
-        <div style={{ position: 'absolute', top: 12, left: 12, padding: '5px 10px', borderRadius: 999, background: 'rgba(6,6,14,0.75)', fontSize: '0.72rem', color: 'var(--text-secondary)', pointerEvents: 'none' }}>
-          WASD / Thumbstick to walk • Drag to rotate camera • Walk into glowing storefronts
+        <div
+          style={{
+            position: 'absolute',
+            top: 10,
+            left: 10,
+            padding: '5px 11px',
+            borderRadius: 999,
+            background: 'rgba(6,8,18,0.78)',
+            fontSize: '0.71rem',
+            color: 'var(--text-secondary)',
+            pointerEvents: 'none',
+          }}
+        >
+          WASD/Stick move • Shift Run • Space Jump • Swipe to orbit camera • Walk into storefronts
         </div>
       </div>
 
@@ -1243,7 +1621,6 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
             </div>
           </div>
 
-          {/* Local Mic Level Bar */}
           {voiceMode !== 'off' && (
             <div style={{ marginBottom: 12 }}>
               <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', marginBottom: 4 }}>
@@ -1255,7 +1632,6 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
             </div>
           )}
 
-          {/* Voice Scope Selector: Proximity vs Private Crew Channel */}
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 12 }}>
             <button
               type="button"
@@ -1309,11 +1685,10 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
             )}
           </div>
 
-          {/* Nearby & Connected Players with Individual Volume, Mute, Friend Call, Block & Report */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {remotePlayers.length === 0 ? (
               <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
-                No other players are currently in Clout City right now. Open Clout City on a second phone or browser window to test live 3D spatial proximity audio!
+                No other players are currently in Clout City right now. Open Clout City on a second device to test live 3D multiplayer &amp; spatial proximity audio!
               </p>
             ) : (
               remotePlayers.map((rp) => {
@@ -1456,7 +1831,7 @@ export const CloutCityWorld: React.FC<CloutCityWorldProps> = ({
           ownedItems={ownedSet}
           savedOutfits={cityProfile.savedOutfits}
           cloutCoins={cityProfile.cloutCoins}
-          onClose={() => setActiveBuilding(null)}
+          onClose={handleCloseBuildingModal}
           onEquipConfig={handleEquipConfig}
           onPurchaseItem={handlePurchaseItem}
           onRewardedUnlockItem={handleRewardedUnlockItem}
