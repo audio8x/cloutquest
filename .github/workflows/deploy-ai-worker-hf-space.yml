@@ -1,0 +1,96 @@
+name: Sync AI Vocal Worker to Hugging Face Space
+
+on:
+  workflow_dispatch:
+    inputs:
+      hf_space_repo:
+        description: "Your Hugging Face Space ID (e.g. yourusername/clout-ai-vocal-worker)"
+        required: true
+        type: string
+      space_sdk:
+        description: "Space SDK: gradio (Free ZeroGPU for eligible accounts >30d) or docker (HF PRO CPU Basic 16GB)"
+        required: true
+        default: "gradio"
+        type: choice
+        options:
+          - gradio
+          - docker
+
+jobs:
+  sync-hf-space:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install huggingface_hub
+        run: pip install --upgrade huggingface_hub
+
+      - name: Validate HF_TOKEN secret
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::Missing HF_TOKEN in GitHub Repository Secrets (Settings -> Secrets and variables -> Actions)."
+            exit 1
+          fi
+
+      - name: Prepare & Upload ai-worker to Hugging Face Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE_REPO: ${{ inputs.hf_space_repo }}
+          SPACE_SDK: ${{ inputs.space_sdk }}
+        run: |
+          mkdir -p /tmp/hf_stage
+          cp -r ai-worker/* /tmp/hf_stage/
+          rm -rf /tmp/hf_stage/.venv /tmp/hf_stage/models /tmp/hf_stage/__pycache__ /tmp/hf_stage/openvoice_mit/__pycache__
+
+          if [ "$SPACE_SDK" = "docker" ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          readme = Path("/tmp/hf_stage/README.md")
+          text = readme.read_text(encoding="utf-8")
+          text = text.replace("sdk: gradio\nsdk_version: 5.29.0\npython_version: 3.12\napp_file: app.py", "sdk: docker\napp_port: 7860")
+          readme.write_text(text, encoding="utf-8")
+          PY
+          else
+            # Keep Gradio SDK requirements compatible with HF ZeroGPU (torch & gradio are preinstalled in Gradio ZeroGPU image)
+            python3 - <<'PY'
+          from pathlib import Path
+          req = Path("/tmp/hf_stage/requirements.txt")
+          lines = [
+              ln for ln in req.read_text(encoding="utf-8").splitlines()
+              if not ln.strip().startswith(("torch", "torchaudio"))
+          ]
+          req.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          fi
+
+          python3 - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          repo_id = os.environ["HF_SPACE_REPO"].strip()
+          api.upload_folder(
+              folder_path="/tmp/hf_stage",
+              repo_id=repo_id,
+              repo_type="space",
+              commit_message=f"Deploy Clout City Records AI Vocal Worker ({os.environ['SPACE_SDK']})",
+          )
+          owner, name = repo_id.split("/", 1)
+          subdomain = f"{owner}-{name}".lower().replace("_", "-")
+          direct_url = f"https://{subdomain}.hf.space"
+          print(f"Uploaded successfully! Direct worker URL: {direct_url}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as s:
+              s.write(f"### Synced AI Vocal Worker to Hugging Face Space `{repo_id}`\n\n")
+              s.write(f"- **SDK**: `{os.environ['SPACE_SDK']}`\n")
+              s.write(f"- **Direct `CLOUT_AI_WORKER_URL`**: `{direct_url}`\n")
+              s.write(f"- **Space Page**: https://huggingface.co/spaces/{repo_id}\n\n")
+              s.write("Wait ~3–5 minutes for the Space status badge to turn green (**Running**), then verify `" + direct_url + "/health`.\n")
+          PY

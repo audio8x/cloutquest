@@ -643,7 +643,7 @@ export const MultitrackStudio: React.FC<MultitrackStudioProps> = ({
                     <Upload size={12} /> {track.role === 'instrumental' ? 'Import Beat' : 'Import Audio'}
                     <input
                       type="file"
-                      accept="audio/*"
+                      accept="audio/*,.wav,.mp3,.m4a,.aac,.ogg,.flac,.webm,audio/wav,audio/x-wav,audio/mpeg,audio/mp4"
                       style={{ display: 'none' }}
                       onChange={(e) => {
                         void handleImportFile(track.id, e.target.files?.[0] || null);

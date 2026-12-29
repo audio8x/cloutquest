@@ -1,0 +1,26 @@
+# Clout City Records — NVIDIA CUDA GPU AI Vocal Generation Worker
+# Deploy on Google Cloud Run GPU (NVIDIA L4), RunPod, Modal, or any CUDA host.
+# Runs Kokoro-82M (Apache 2.0) + OpenVoice v2 (MIT) on CUDA with sub-second voice cloning,
+# and supports optional ACE-Step 1.5 (MIT) via ACESTEP_API_URL.
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PORT=8091
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.11 python3.11-venv python3-pip libsndfile1 ffmpeg build-essential curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY requirements.txt .
+RUN python3.11 -m pip install --no-cache-dir --upgrade pip && \
+    python3.11 -m pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cu124 && \
+    python3.11 -m pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+RUN python3.11 download_models.py
+
+EXPOSE 8091
+CMD ["python3.11", "-m", "uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8091"]

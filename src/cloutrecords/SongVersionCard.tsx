@@ -45,25 +45,31 @@ export const SongVersionCard: React.FC<SongVersionCardProps> = ({
       ? version.instrumentalMp3Url
       : version.mixMp3Url;
 
+  const [playError, setPlayError] = useState('');
+
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
     el.pause();
+    el.load();
     setPlaying(false);
     setProgress(0);
     setCurrentSec(0);
+    setPlayError('');
   }, [activeUrl]);
 
   const togglePlay = async () => {
     const el = audioRef.current;
     if (!el) return;
     if (el.paused) {
+      setPlayError('');
       try {
         await el.play();
         setPlaying(true);
         onPlayStarted?.();
-      } catch {
+      } catch (err) {
         setPlaying(false);
+        setPlayError(err instanceof Error ? err.message : 'Tap again to start playback.');
       }
     } else {
       el.pause();
@@ -79,7 +85,7 @@ export const SongVersionCard: React.FC<SongVersionCardProps> = ({
   };
 
   const accentHex =
-    version.versionIndex === 1 ? '#00e5ff' : version.versionIndex === 2 ? '#f43f5e' : '#a855f7';
+    version.versionIndex === 1 ? '#00e5ff' : version.versionIndex === 2 ? '#a855f7' : '#f43f5e';
 
   const triggerDownload = (url: string, filename: string) => {
     const sep = url.includes('?') ? '&' : '?';
@@ -87,6 +93,7 @@ export const SongVersionCard: React.FC<SongVersionCardProps> = ({
     const a = document.createElement('a');
     a.href = dlUrl;
     a.download = filename;
+    a.rel = 'noopener';
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -142,6 +149,26 @@ export const SongVersionCard: React.FC<SongVersionCardProps> = ({
         </div>
       </div>
 
+      {/* Applied Real AI Vocal & Mastering Telemetry Badges */}
+      {version.dspSummary && (
+        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', fontSize: '0.66rem', color: 'var(--text-secondary)' }}>
+          <span className="cq-pill muted" style={{ fontSize: '0.64rem', padding: '2px 7px' }}>
+            AutoTune {version.dspSummary.autotuneIntensity}%
+          </span>
+          <span className="cq-pill muted" style={{ fontSize: '0.64rem', padding: '2px 7px' }}>
+            {version.dspSummary.reverbPreset.replace('_', ' ')} • {version.dspSummary.delayMs}
+          </span>
+          <span className="cq-pill muted" style={{ fontSize: '0.64rem', padding: '2px 7px' }}>
+            48kHz 24-bit WAV • {version.dspSummary.targetMasterLufs} LUFS
+          </span>
+          {version.dspSummary.flowStyle && (
+            <span className="cq-pill muted" style={{ fontSize: '0.64rem', padding: '2px 7px', color: accentHex }}>
+              {version.dspSummary.flowStyle}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Stem Preview Switcher (Full Master vs Isolated Vocals vs Isolated Instrumental) */}
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
         <div style={{ display: 'flex', gap: 5 }}>
@@ -188,6 +215,10 @@ export const SongVersionCard: React.FC<SongVersionCardProps> = ({
           </div>
         </div>
       </div>
+
+      {playError && (
+        <div style={{ fontSize: '0.72rem', color: '#ff4d6d' }}>{playError}</div>
+      )}
 
       <audio
         ref={audioRef}

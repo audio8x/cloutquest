@@ -6,3 +6,7 @@ dist/
 .DS_Store
 coverage/
 *.tsbuildinfo
+ai-worker/.venv/
+ai-worker/models/
+__pycache__/
+*.pyc

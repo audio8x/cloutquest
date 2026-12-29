@@ -1,0 +1,65 @@
+name: Deploy AI Vocal Worker to Modal (Free $30/mo Tier)
+
+on:
+  workflow_dispatch:
+    inputs:
+      compute_mode:
+        description: "Compute mode: cpu (2 cores / 4 GiB RAM, ~40-60s) or T4 (NVIDIA T4 GPU, ~15-25s)"
+        required: true
+        default: "cpu"
+        type: choice
+        options:
+          - cpu
+          - T4
+
+jobs:
+  deploy-modal-worker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Modal CLI
+        run: pip install --upgrade modal
+
+      - name: Validate Modal credentials
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: |
+          if [ -z "$MODAL_TOKEN_ID" ] || [ -z "$MODAL_TOKEN_SECRET" ]; then
+            echo "::error::Missing MODAL_TOKEN_ID or MODAL_TOKEN_SECRET in GitHub Repository Secrets (Settings -> Secrets and variables -> Actions)."
+            exit 1
+          fi
+
+      - name: Deploy Clout City Records AI Vocal Worker to Modal
+        id: deploy
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          CLOUT_AI_WORKER_TOKEN: ${{ secrets.CLOUT_AI_WORKER_TOKEN }}
+          MODAL_GPU: ${{ inputs.compute_mode == 'T4' && 'T4' || '' }}
+        run: |
+          modal deploy ai-worker/modal_app.py | tee modal_deploy.log
+          WORKER_URL=$(grep -Eo 'https://[a-zA-Z0-9._-]+\.modal\.run' modal_deploy.log | head -n 1 || true)
+          echo "worker_url=$WORKER_URL" >> "$GITHUB_OUTPUT"
+          echo "### Clout City Records AI Vocal Worker Deployed!" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$WORKER_URL" ]; then
+            echo "**CLOUT_AI_WORKER_URL**: \`$WORKER_URL\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "Verifying live worker /health endpoint..."
+            curl -fsS --max-time 60 "$WORKER_URL/health" | tee health.json
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat health.json >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Check the deploy log above for your Modal .modal.run URL." >> "$GITHUB_STEP_SUMMARY"
+          fi

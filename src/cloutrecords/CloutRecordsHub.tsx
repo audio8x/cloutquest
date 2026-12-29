@@ -143,9 +143,17 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
   const [autoDetectKey, setAutoDetectKey] = useState<boolean>(true);
   const [vocalStyle, setVocalStyle] = useState<VocalStyle>('Melodic Flow');
   const [presetId, setPresetId] = useState<VocalPresetId>('melodic_rap');
-  const [fx, setFx] = useState<VocalFxSettings>(() => cloneFxDefaults('melodic_rap'));
+  const [fx, setFx] = useState<VocalFxSettings>(() => ({
+    ...cloneFxDefaults('melodic_rap'),
+    vocalEnergy: 74,
+    melodyComplexity: 68,
+    vocalClarity: 78,
+    harmonyIntensity: 48,
+    vocalVolume: 100,
+    instrumentalVolume: 100,
+  }));
 
-  // Step 5 Microphone / Vocal Capture State
+  // Step 5 Microphone / Voice Reference Capture State
   const [hardwareProfile, setHardwareProfile] = useState<MicHardwareProfileId>('iphone_mic');
   const [monitorEnabled, setMonitorEnabled] = useState(false);
   const [latencyMs, setLatencyMs] = useState(MIC_HARDWARE_PROFILES.iphone_mic.recommendedLatencyCompMs);
@@ -158,6 +166,7 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
   const [vocalPreviewUrl, setVocalPreviewUrl] = useState('');
   const [vocalWaveform, setVocalWaveform] = useState<number[]>([]);
   const [vocalDurationSec, setVocalDurationSec] = useState(0);
+  const [voiceRefConsent, setVoiceRefConsent] = useState(false);
   const [customBeatBlob, setCustomBeatBlob] = useState<Blob | null>(null);
   const [customBeatName, setCustomBeatName] = useState('');
 
@@ -260,28 +269,54 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
     void refreshAllData();
   }, [refreshAllData]);
 
-  // Poll active background generation job until completed/failed
+  // Poll active background generation job until completed/failed (with failure recovery so it never gets stuck!)
   useEffect(() => {
-    if (!activeJob || activeJob.status === 'completed' || activeJob.status === 'failed') return;
-    const timer = window.setInterval(async () => {
+    if (!activeJob || activeJob.jobId === 'uploading' || activeJob.status === 'completed' || activeJob.status === 'failed') return;
+    let consecutiveErrors = 0;
+    let cancelled = false;
+    const poll = async () => {
       try {
         const res = await apiRequest<{ job: GenerationJobStatus }>(`/api/records/jobs/${activeJob.jobId}`);
+        if (cancelled) return;
+        consecutiveErrors = 0;
         if (res.job) {
           setActiveJob(res.job);
           if (res.job.status === 'completed' && res.job.song) {
             setGeneratedSong(res.job.song);
-            onNotify(`3 unique mastered versions of "${res.job.song.title}" are ready to play & download!`);
+            onNotify(`3 genuinely distinct mastered versions of "${res.job.song.title}" are ready to play & download!`);
             void refreshAllData();
           } else if (res.job.status === 'failed') {
             onNotify(res.job.error || 'Song generation failed.', true);
             void refreshAllData();
           }
         }
-      } catch {
-        // transient poll error
+      } catch (err) {
+        if (cancelled) return;
+        consecutiveErrors += 1;
+        const msg = err instanceof Error ? err.message : 'Lost connection to audio mastering server.';
+        if (consecutiveErrors >= 5 || msg.toLowerCase().includes('not found')) {
+          setActiveJob((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: 'failed',
+                  stage: 'failed',
+                  error: `${msg} Please tap Retry to restart generation.`,
+                  message: `${msg} Please tap Retry to restart generation.`,
+                }
+              : null
+          );
+          onNotify(msg, true);
+        }
       }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
     }, 850);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [activeJob?.jobId, activeJob?.status, refreshAllData]);
 
   // ---- STEP 5 VOCAL RECORDING HANDLERS ----
@@ -345,7 +380,7 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
     }
   };
 
-  // ---- STEP 7 LAUNCH REAL BACKGROUND 3-VERSION SONG GENERATION ----
+  // ---- STEP 7 LAUNCH REAL BACKGROUND 3-VERSION AI SONG GENERATION ----
   const handleGenerateThreeSongs = async () => {
     if (!currentUserId) return onSignIn();
     if (songTitle.trim().length < 2) {
@@ -354,11 +389,16 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
     }
     if (lyrics.trim().length < 8) {
       setWizardStep(2);
-      return onNotify('Step 2: Original lyrics are required before generating songs.', true);
+      return onNotify('Step 2: Enter original lyrics so the AI can generate new vocal performances.', true);
     }
     if (!vocalBlob) {
       setWizardStep(5);
-      return onNotify('Step 5: Record your voice or import a vocal recording first.', true);
+      return onNotify('Step 5: Record or upload a voice reference recording of your own voice first.', true);
+    }
+    const consentOk = voiceRefConsent || Boolean(voiceProfile?.consentGranted && voiceProfile?.status === 'active');
+    if (!consentOk) {
+      setWizardStep(5);
+      return onNotify('Step 5: Please confirm voice owner consent before generating AI vocals in your voice.', true);
     }
 
     try {
@@ -370,8 +410,8 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
         status: 'queued',
         stage: 'queued',
         progress: 2,
-        message: 'Uploading authorized vocal audio to Clout Records mastering server...',
-        logs: ['Encoding audio payload...'],
+        message: 'Uploading authorized voice reference & beat to Clout Records AI engine...',
+        logs: ['Encoding voice reference & instrumental payload...'],
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       });
@@ -392,6 +432,7 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
           autoDetectKey,
           vocalStyle,
           presetId,
+          voiceConsentGranted: true,
           fxSettings: fx,
           vocalAudioBase64,
           vocalFileExt: guessAudioExt(vocalBlob, vocalName),
@@ -406,14 +447,26 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
         status: 'running',
         stage: 'analyzing_vocals',
         progress: 10,
-        message: 'Running server-side pitch detection, AutoTune & 3-version mastering...',
-        logs: ['Background job started on Clout Records server.'],
+        message: 'Analyzing voice reference & generating 3 NEW AI vocal songs from your lyrics...',
+        logs: ['AI Vocal Generation job started on Clout Records server.'],
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       });
     } catch (err) {
-      setActiveJob(null);
-      onNotify(err instanceof Error ? err.message : 'Failed to start generation.', true);
+      const msg = err instanceof Error ? err.message : 'Failed to start generation.';
+      setActiveJob({
+        jobId: 'failed_init',
+        ownerUid: currentUserId,
+        status: 'failed',
+        stage: 'failed',
+        progress: 0,
+        message: msg,
+        error: msg,
+        logs: [msg],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      onNotify(msg, true);
     }
   };
 
@@ -624,7 +677,10 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                 <Disc3 size={12} /> CLOUT RECORDS AI STUDIO
               </span>
               <span className="cq-pill blue">
-                <Sparkles size={12} /> {providerStatus?.audioMastering.available ? 'FFmpeg + RubberBand Mastering Active' : 'Studio DSP'}
+                <Sparkles size={12} />{' '}
+                {providerStatus?.aiVocalGeneration?.available
+                  ? `AI Vocal Engine Ready (Kokoro-82M + OpenVoice v2 + PyWORLD 48kHz)`
+                  : 'AI Vocal Worker Not Connected'}
               </span>
               {wallet && (
                 <span className="cq-pill purple">
@@ -636,8 +692,25 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
               Clout Records — AI Recording Studio
             </h1>
             <p className="cq-subtitle" style={{ maxWidth: 680 }}>
-              Record real vocals through our Web Audio AudioWorklet, write original lyrics, dial in AutoTune &amp; 10 studio vocal presets, and master 3 unique downloadable MP3/WAV songs with isolated stems directly inside Clout City.
+              Record or upload your voice reference, write original lyrics, select your beat &amp; genre, and generate 3 genuinely new AI-sung/rapped songs in your recognizable voice mastered to 48 kHz 24-bit WAV &amp; 320 kbps MP3.
             </p>
+            {providerStatus?.aiVocalGeneration && !providerStatus.aiVocalGeneration.available && (
+              <div
+                role="alert"
+                style={{
+                  marginTop: 10,
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  background: 'rgba(255,77,109,0.14)',
+                  border: '1px solid rgba(255,77,109,0.5)',
+                  fontSize: '0.78rem',
+                  color: '#fecdd3',
+                }}
+              >
+                <strong>AI Vocal Generation Worker Offline:</strong>{' '}
+                {(providerStatus.aiVocalGeneration.missingRequirements || []).join(' • ')}
+              </div>
+            )}
           </div>
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -1044,7 +1117,7 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                   <input
                     id="records-import-vocal-input"
                     type="file"
-                    accept="audio/*"
+                    accept="audio/*,.wav,.mp3,.m4a,.aac,.ogg,.flac,.webm,audio/wav,audio/x-wav,audio/mpeg,audio/mp4"
                     style={{ display: 'none' }}
                     onChange={(e) => {
                       void handleImportVocalFile(e.target.files?.[0] || null);
@@ -1057,14 +1130,14 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                   <Upload size={15} /> {customBeatName ? `Beat: ${customBeatName.slice(0, 18)}` : 'Optional: Import Own Beat'}
                   <input
                     type="file"
-                    accept="audio/*"
+                    accept="audio/*,.wav,.mp3,.m4a,.aac,.ogg,.flac,.webm,audio/wav,audio/x-wav,audio/mpeg,audio/mp4"
                     style={{ display: 'none' }}
                     onChange={(e) => {
                       const f = e.target.files?.[0] || null;
                       if (f) {
                         setCustomBeatBlob(f);
                         setCustomBeatName(f.name);
-                        onNotify(`Attached custom beat "${f.name}" for Version 1!`);
+                        onNotify(`Attached beat "${f.name}" — BPM & musical key will be auto-detected for all 3 studio versions!`);
                       }
                       e.currentTarget.value = '';
                     }}
@@ -1072,13 +1145,13 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                 </label>
               </div>
 
-              {/* Recorded Vocal Preview & Waveform */}
+              {/* Recorded Voice Reference Preview & Waveform */}
               {vocalBlob && (
                 <div style={{ padding: 12, borderRadius: 12, background: 'rgba(0,229,255,0.08)', border: '1px solid rgba(0,229,255,0.35)' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                     <strong style={{ fontSize: '0.86rem', color: '#00e5ff' }}>
                       <CheckCircle2 size={14} style={{ verticalAlign: 'middle', marginRight: 5 }} />
-                      {vocalName} ({vocalDurationSec.toFixed(1)}s)
+                      Voice Reference: {vocalName} ({vocalDurationSec.toFixed(1)}s)
                     </strong>
                     <button
                       type="button"
@@ -1093,42 +1166,94 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                       Clear Take
                     </button>
                   </div>
+                  <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginBottom: 6 }}>
+                    Used strictly as your voice tone &amp; pitch reference — the AI will generate brand-new vocal performances singing/rapping your submitted lyrics.
+                  </div>
                   <WaveformCanvas peaks={vocalWaveform} accentHex="#00e5ff" height={44} />
                   {vocalPreviewUrl && (
-                    <audio controls src={vocalPreviewUrl} style={{ width: '100%', height: 34, marginTop: 8 }} />
+                    <audio controls playsInline src={vocalPreviewUrl} style={{ width: '100%', height: 34, marginTop: 8 }} />
                   )}
                 </div>
               )}
 
+              {/* Explicit Voice Owner Consent (Required before AI voice replication!) */}
+              <label
+                style={{
+                  display: 'flex',
+                  gap: 10,
+                  alignItems: 'flex-start',
+                  fontSize: '0.8rem',
+                  cursor: 'pointer',
+                  padding: 11,
+                  borderRadius: 10,
+                  marginTop: 12,
+                  background: 'rgba(168,85,247,0.08)',
+                  border: '1px solid rgba(168,85,247,0.35)',
+                }}
+              >
+                <input
+                  id="records-voice-consent-checkbox"
+                  type="checkbox"
+                  checked={voiceRefConsent || Boolean(voiceProfile?.consentGranted && voiceProfile?.status === 'active')}
+                  onChange={(e) => setVoiceRefConsent(e.target.checked)}
+                  style={{ marginTop: 3 }}
+                />
+                <span>
+                  <strong>Voice Owner Consent (Required):</strong> I confirm this recording is strictly my own voice (or I have explicit permission from the voice owner) and I authorize Clout Records AI to replicate this voice to sing/rap my submitted lyrics.
+                </span>
+              </label>
+
               <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 14 }}>
                 <button type="button" className="btn-ghost" onClick={() => setWizardStep(4)}>← Back</button>
-                <button type="button" className="btn-glow" disabled={!vocalBlob} onClick={() => setWizardStep(6)}>
-                  Next: AutoTune &amp; Vocal Presets →
+                <button
+                  type="button"
+                  className="btn-glow"
+                  disabled={!vocalBlob || !(voiceRefConsent || Boolean(voiceProfile?.consentGranted && voiceProfile?.status === 'active'))}
+                  onClick={() => setWizardStep(6)}
+                >
+                  Next: Studio Controls &amp; Mix →
                 </button>
               </div>
             </div>
           )}
 
-          {/* STEP 6: AUTOTUNE INTENSITY, 10 VOCAL PRESETS & MANUAL / AUTO AI MIX */}
+          {/* STEP 6: STUDIO CONTROLS (GENRE, AUTOTUNE, ENERGY, MELODY, CLARITY, HARMONIES, REVERB, DELAY, VOLUMES) */}
           {wizardStep === 6 && (
             <div className="cq-card" style={{ padding: 20 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, alignItems: 'center', marginBottom: 12 }}>
                 <div>
                   <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.25rem' }}>
-                    Step 6: AutoTune Intensity &amp; Studio Vocal Preset
+                    Step 6: AI Vocal Generation &amp; Studio Mix Controls
                   </h2>
                   <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                    Choose from 10 studio vocal chains or switch to Manual FX to dial in every processor.
+                    Dial in Genre, Auto-Tune, Vocal Energy, Melody Complexity, Clarity, Harmonies, Reverb, Delay &amp; Mix Volumes.
                   </p>
                 </div>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: '0.82rem', fontWeight: 700, cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={fx.autoAiMix}
-                    onChange={(e) => setFx((prev) => ({ ...prev, autoAiMix: e.target.checked }))}
-                  />
-                  Automatic AI Mixing &amp; -14 LUFS Mastering
-                </label>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <select
+                    aria-label="Genre"
+                    className="cq-select"
+                    style={{ padding: '6px 10px', fontSize: '0.8rem' }}
+                    value={genre}
+                    onChange={(e) => {
+                      const g = e.target.value as MusicGenre;
+                      setGenre(g);
+                      setBpm(GENRE_METADATA[g].defaultBpm);
+                    }}
+                  >
+                    {MUSIC_GENRES.map((g) => (
+                      <option key={g} value={g}>Genre: {g}</option>
+                    ))}
+                  </select>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: '0.8rem', fontWeight: 700, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={fx.autoAiMix}
+                      onChange={(e) => setFx((prev) => ({ ...prev, autoAiMix: e.target.checked }))}
+                    />
+                    Auto Genre Mastering
+                  </label>
+                </div>
               </div>
 
               {/* 10 Vocal Presets Grid */}
@@ -1147,7 +1272,16 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                           return;
                         }
                         setPresetId(p.id);
-                        setFx({ ...p.defaults, autoAiMix: fx.autoAiMix });
+                        setFx((prev) => ({
+                          ...p.defaults,
+                          vocalEnergy: prev.vocalEnergy ?? 74,
+                          melodyComplexity: prev.melodyComplexity ?? 68,
+                          vocalClarity: prev.vocalClarity ?? 78,
+                          harmonyIntensity: p.defaults.harmoniesMix,
+                          vocalVolume: prev.vocalVolume ?? 100,
+                          instrumentalVolume: prev.instrumentalVolume ?? 100,
+                          autoAiMix: prev.autoAiMix,
+                        }));
                       }}
                       style={{
                         padding: 11,
@@ -1168,23 +1302,24 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                 })}
               </div>
 
-              {/* AutoTune Intensity + Full Studio FX Sliders */}
+              {/* All Required Studio Controls + Pro Mix Sliders */}
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(195px, 1fr))', gap: 12 }}>
                 {[
-                  { label: `AutoTune Intensity (${fx.autotuneIntensity}%)`, key: 'autotuneIntensity' as const, min: 0, max: 100, step: 1 },
-                  { label: `Retune Speed (${fx.retuneSpeedMs}ms)`, key: 'retuneSpeedMs' as const, min: 0, max: 100, step: 2 },
-                  { label: `Noise Reduction (${fx.noiseReduction}%)`, key: 'noiseReduction' as const, min: 0, max: 100, step: 1 },
-                  { label: `Compression (${fx.compression}%)`, key: 'compression' as const, min: 0, max: 100, step: 1 },
-                  { label: `De-Esser (${fx.deEsser}%)`, key: 'deEsser' as const, min: 0, max: 100, step: 1 },
-                  { label: `EQ Low (${fx.eqLowDb > 0 ? '+' : ''}${fx.eqLowDb} dB)`, key: 'eqLowDb' as const, min: -6, max: 6, step: 0.5 },
-                  { label: `EQ Mid (${fx.eqMidDb > 0 ? '+' : ''}${fx.eqMidDb} dB)`, key: 'eqMidDb' as const, min: -6, max: 6, step: 0.5 },
-                  { label: `EQ High / Air (${fx.eqHighDb > 0 ? '+' : ''}${fx.eqHighDb} dB)`, key: 'eqHighDb' as const, min: -6, max: 6, step: 0.5 },
-                  { label: `Studio Reverb (${fx.reverbMix}%)`, key: 'reverbMix' as const, min: 0, max: 100, step: 1 },
-                  { label: `Tempo Delay (${fx.delayMix}%)`, key: 'delayMix' as const, min: 0, max: 100, step: 1 },
-                  { label: `Vocal Doubling (${fx.vocalDoubling}%)`, key: 'vocalDoubling' as const, min: 0, max: 100, step: 1 },
-                  { label: `Harmonies (${fx.harmoniesMix}%)`, key: 'harmoniesMix' as const, min: 0, max: 100, step: 1 },
-                  { label: `Stereo Enhancement (${fx.stereoWidth}%)`, key: 'stereoWidth' as const, min: 0, max: 100, step: 1 },
-                  { label: `Pitch / Formant (${fx.pitchShiftSemitones} st)`, key: 'pitchShiftSemitones' as const, min: -4, max: 4, step: 1 },
+                  { label: `Auto-Tune Intensity (${fx.autotuneIntensity}%)`, key: 'autotuneIntensity' as const, min: 0, max: 100, step: 1, def: 78 },
+                  { label: `Vocal Energy (${fx.vocalEnergy ?? 74}%)`, key: 'vocalEnergy' as const, min: 0, max: 100, step: 1, def: 74 },
+                  { label: `Melody Complexity (${fx.melodyComplexity ?? 68}%)`, key: 'melodyComplexity' as const, min: 0, max: 100, step: 1, def: 68 },
+                  { label: `Vocal Clarity (${fx.vocalClarity ?? 78}%)`, key: 'vocalClarity' as const, min: 0, max: 100, step: 1, def: 78 },
+                  { label: `Harmony Intensity (${fx.harmonyIntensity ?? fx.harmoniesMix}%)`, key: 'harmonyIntensity' as const, min: 0, max: 100, step: 1, def: 48 },
+                  { label: `Reverb (${fx.reverbMix}%)`, key: 'reverbMix' as const, min: 0, max: 100, step: 1, def: 36 },
+                  { label: `Delay (${fx.delayMix}%)`, key: 'delayMix' as const, min: 0, max: 100, step: 1, def: 26 },
+                  { label: `Vocal Volume (${fx.vocalVolume ?? 100}%)`, key: 'vocalVolume' as const, min: 25, max: 150, step: 1, def: 100 },
+                  { label: `Instrumental Volume (${fx.instrumentalVolume ?? 100}%)`, key: 'instrumentalVolume' as const, min: 25, max: 150, step: 1, def: 100 },
+                  { label: `Noise Reduction (${fx.noiseReduction}%)`, key: 'noiseReduction' as const, min: 0, max: 100, step: 1, def: 64 },
+                  { label: `Compression (${fx.compression}%)`, key: 'compression' as const, min: 0, max: 100, step: 1, def: 72 },
+                  { label: `De-Esser (${fx.deEsser}%)`, key: 'deEsser' as const, min: 0, max: 100, step: 1, def: 58 },
+                  { label: `EQ Low (${fx.eqLowDb > 0 ? '+' : ''}${fx.eqLowDb} dB)`, key: 'eqLowDb' as const, min: -6, max: 6, step: 0.5, def: 0 },
+                  { label: `EQ Mid (${fx.eqMidDb > 0 ? '+' : ''}${fx.eqMidDb} dB)`, key: 'eqMidDb' as const, min: -6, max: 6, step: 0.5, def: 2 },
+                  { label: `EQ High / Air (${fx.eqHighDb > 0 ? '+' : ''}${fx.eqHighDb} dB)`, key: 'eqHighDb' as const, min: -6, max: 6, step: 0.5, def: 3 },
                 ].map((ctrl) => (
                   <label key={ctrl.key} style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
                     <span>{ctrl.label}</span>
@@ -1193,8 +1328,16 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                       min={ctrl.min}
                       max={ctrl.max}
                       step={ctrl.step}
-                      value={fx[ctrl.key]}
-                      onChange={(e) => setFx((prev) => ({ ...prev, [ctrl.key]: Number(e.target.value), autoAiMix: false }))}
+                      value={Number(fx[ctrl.key] ?? ctrl.def)}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        setFx((prev) => ({
+                          ...prev,
+                          [ctrl.key]: val,
+                          ...(ctrl.key === 'harmonyIntensity' ? { harmoniesMix: val } : {}),
+                          autoAiMix: false,
+                        }));
+                      }}
                       style={{ width: '100%', accentColor: '#a855f7' }}
                     />
                   </label>
@@ -1248,9 +1391,14 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                     ))}
                   </div>
                   {activeJob.status === 'failed' && (
-                    <button type="button" className="btn-glow" style={{ marginTop: 12 }} onClick={() => setWizardStep(5)}>
-                      Fix Vocal &amp; Retry
-                    </button>
+                    <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+                      <button type="button" className="btn-gold" onClick={() => void handleGenerateThreeSongs()}>
+                        Retry Generation
+                      </button>
+                      <button type="button" className="btn-ghost" onClick={() => setWizardStep(5)}>
+                        Back to Vocals
+                      </button>
+                    </div>
                   )}
                 </div>
               )}
@@ -1263,8 +1411,26 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                         <span className="cq-pill gold" style={{ marginBottom: 4 }}>3 MASTERED VERSIONS READY</span>
                         <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.3rem' }}>{generatedSong.title}</h2>
                         <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: 2 }}>
-                          Genre: {generatedSong.genre} • Detected Key: <strong>{generatedSong.vocalAnalysis.detectedKey} {generatedSong.vocalAnalysis.detectedScale}</strong> ({Math.round(generatedSong.vocalAnalysis.keyConfidence * 100)}% conf, {generatedSong.vocalAnalysis.medianPitchHz} Hz)
+                          Genre: {generatedSong.genre} • Locked Key: <strong>{generatedSong.musicalKey} {generatedSong.musicalScale}</strong> • {generatedSong.bpm} BPM
+                          {generatedSong.instrumentalAnalysis ? ` (Beat detected: ${generatedSong.instrumentalAnalysis.detectedBpm} BPM, ${generatedSong.instrumentalAnalysis.detectedKey} ${generatedSong.instrumentalAnalysis.detectedScale})` : ` (Vocal median: ${generatedSong.vocalAnalysis.medianPitchHz} Hz)`}
                         </div>
+                        {generatedSong.songStructure?.sections && generatedSong.songStructure.sections.length > 0 && (
+                          <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: 6 }}>
+                            {generatedSong.songStructure.sections.map((sec, idx) => (
+                              <span
+                                key={idx}
+                                className="cq-pill muted"
+                                style={{
+                                  fontSize: '0.65rem',
+                                  padding: '2px 7px',
+                                  color: sec.type === 'chorus' || sec.type === 'hook' ? '#f5c542' : 'var(--text-secondary)',
+                                }}
+                              >
+                                {sec.label} ({sec.startSec.toFixed(1)}–{sec.endSec.toFixed(1)}s)
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
                       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                         <input
@@ -1556,7 +1722,7 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                   <Upload size={14} /> Upload Your Own Voice Sample
                   <input
                     type="file"
-                    accept="audio/*"
+                    accept="audio/*,.wav,.mp3,.m4a,.aac,.ogg,.flac,.webm,audio/wav,audio/x-wav,audio/mpeg,audio/mp4"
                     style={{ display: 'none' }}
                     onChange={(e) => {
                       const f = e.target.files?.[0] || null;

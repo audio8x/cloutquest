@@ -8,3 +8,6 @@ coverage/
 *.map
 *.d.ts
 *.tsbuildinfo
+ai-worker/.venv/
+ai-worker/models/
+__pycache__/

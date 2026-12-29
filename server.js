@@ -264,7 +264,13 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
   }
 });
 
-app.use(express.json({ limit: '1mb' }));
+const defaultJsonParser = express.json({ limit: '1mb' });
+app.use((req, res, next) => {
+  if (req.path === '/api/records/jobs' || req.path === '/api/records/voice-profile') {
+    return next();
+  }
+  return defaultJsonParser(req, res, next);
+});
 
 // Security headers
 app.use((req, res, next) => {

@@ -86,7 +86,9 @@ class CloutVocalProcessor extends AudioWorkletProcessor {
       const coeff = targetGate > this.gateEnv ? 0.12 : 0.008;
       this.gateEnv += (targetGate - this.gateEnv) * coeff;
 
-      // Soft-clipping studio limiter
+      // Soft-clipping studio limiter on raw capture (keep intact for server spectral denoiser & TD-PSOLA)
+      const cleanLimited = Math.tanh(raw * 1.05) / Math.tanh(1.05);
+      // Gated monitor output to keep live headphones clean
       const gated = raw * this.gateEnv;
       const limited = Math.tanh(gated * 1.1) / Math.tanh(1.1);
 
@@ -94,10 +96,10 @@ class CloutVocalProcessor extends AudioWorkletProcessor {
       const absLim = Math.abs(limited);
       if (absLim > peak) peak = absLim;
 
-      this.ring[this.ringWrite] = limited;
+      this.ring[this.ringWrite] = cleanLimited;
       this.ringWrite = (this.ringWrite + 1) % this.analysisSize;
 
-      if (pcmCopy) pcmCopy[i] = limited;
+      if (pcmCopy) pcmCopy[i] = cleanLimited;
       if (outCh0) outCh0[i] = limited;
       if (outCh1) outCh1[i] = limited;
     }

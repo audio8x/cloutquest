@@ -1,0 +1,21 @@
+# Clout City Records — Commercially Permitted Open-Source AI Vocal Worker
+# Models:
+#   - Kokoro-82M v1.0 ONNX (Apache 2.0) — neural lyric-to-vocal generation
+#   - OpenVoice v2 ToneColorConverter (MIT) — zero-shot voice reference timbre cloning
+#   - PyWORLD (MIT) — 48 kHz studio singing vocoder & pitch-score resynthesis
+#   - faster-whisper (MIT) — lyric verification & voice reference analysis
+#   - Optional GPU upgrade: ACE-Step 1.5 (MIT) via ACESTEP_API_URL or Qwen3-TTS (Apache 2.0)
+
+torch>=2.3.0
+torchaudio>=2.3.0
+kokoro-onnx>=0.4.9
+soundfile>=0.12.1
+pyworld>=0.3.4
+scipy>=1.13.0
+librosa>=0.10.2
+numpy>=1.26.0
+faster-whisper>=1.1.0
+fastapi>=0.115.0
+uvicorn>=0.32.0
+python-multipart>=0.0.12
+requests>=2.32.0

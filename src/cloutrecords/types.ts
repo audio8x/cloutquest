@@ -87,18 +87,25 @@ export type MicHardwareProfileId =
 export interface VocalFxSettings {
   autotuneIntensity: number; // 0..100
   retuneSpeedMs: number; // 0..120 (0 = instant robotic snap)
+  vocalEnergy?: number; // 0..100
+  melodyComplexity?: number; // 0..100
+  vocalClarity?: number; // 0..100
+  harmonyIntensity?: number; // 0..100
   noiseReduction: number; // 0..100
   eqLowDb: number; // -8..8
   eqMidDb: number; // -8..8
   eqHighDb: number; // -8..8
   compression: number; // 0..100
   deEsser: number; // 0..100
+  saturation?: number; // 0..100 analog warmth / tube saturation
   reverbMix: number; // 0..100
   delayMix: number; // 0..100
   vocalDoubling: number; // 0..100
   harmoniesMix: number; // 0..100
   stereoWidth: number; // 0..100
-  pitchShiftSemitones: number; // -6..6 (for Deep Vocals etc.)
+  pitchShiftSemitones: number; // -6..6
+  vocalVolume?: number; // 10..160 (%)
+  instrumentalVolume?: number; // 10..160 (%)
   autoAiMix: boolean;
 }
 
@@ -127,11 +134,72 @@ export interface VocalAnalysisReport {
   detectedScale: MusicalScale;
   keyConfidence: number; // 0..1
   medianPitchHz: number;
+  minPitchHz?: number;
+  maxPitchHz?: number;
+  registerLabel?: string;
   voicedRatio: number; // 0..1
   peakDb: number;
   rmsDb: number;
   durationSec: number;
   sampleRate: number;
+  trimmedLeadingSec?: number;
+  syncDelayMs?: number;
+  rawReferenceReusedAsOutput?: boolean;
+}
+
+export interface InstrumentalAnalysisReport {
+  detectedKey: MusicalKey;
+  detectedScale: MusicalScale;
+  keyConfidence: number;
+  detectedBpm: number;
+  bpmConfidence: number;
+  firstBeatSec: number;
+  rmsDb: number;
+  durationSec: number;
+}
+
+export interface SongSectionSpan {
+  type: 'intro' | 'verse' | 'pre_chorus' | 'chorus' | 'hook' | 'bridge' | 'outro';
+  label: string;
+  startSec: number;
+  endSec: number;
+  wordCount: number;
+  energyScore: number;
+}
+
+export interface SongStructureReport {
+  sections: SongSectionSpan[];
+  hasChorusOrHook: boolean;
+  totalWordCount: number;
+}
+
+export interface VersionDspSummary {
+  autotuneIntensity: number;
+  retuneSpeedMs: number;
+  vocalEnergy?: number;
+  melodyComplexity?: number;
+  vocalClarity?: number;
+  harmonyIntensity?: number;
+  meanPitchCorrectionCents?: number;
+  saturation?: number;
+  reverbPreset: string;
+  reverbWet: number;
+  delayMs: string;
+  delayWet: number;
+  stereoSideLevel: number;
+  genreProfile: string;
+  flowStyle?: string;
+  melodySample?: number[];
+  linesPerformed?: number;
+  aiModelStack?: string;
+  harmonyVoices?: number;
+  vocalBalanceTrimDb: number;
+  instrumentalTrimDb?: number;
+  targetMasterLufs: number;
+  syncDelayMs?: number;
+  rawReferenceReused?: boolean;
+  wavFormat?: string;
+  mp3Format?: string;
 }
 
 export interface SongVersionArtifact {
@@ -153,6 +221,7 @@ export interface SongVersionArtifact {
   instrumentalWavUrl: string;
   stemsSupported: boolean;
   providerEngine: string;
+  dspSummary?: VersionDspSummary;
   generatedAt: string;
 }
 
@@ -173,6 +242,8 @@ export interface StudioSongRecord {
   presetId: VocalPresetId;
   fxSettings: VocalFxSettings;
   vocalAnalysis: VocalAnalysisReport;
+  instrumentalAnalysis?: InstrumentalAnalysisReport;
+  songStructure?: SongStructureReport;
   versions: SongVersionArtifact[];
   publishedVersionIndex: 1 | 2 | 3 | null;
   visibility: 'private' | 'published';
@@ -333,16 +404,31 @@ export interface RecordsProviderStatus {
     available: boolean;
     mp3Supported: boolean;
     wavSupported: boolean;
+    wavBitDepth?: number;
+    sampleRate?: number;
     rubberbandSupported: boolean;
+    convolutionReverbSupported?: boolean;
+    sidechainSupported?: boolean;
+  };
+  aiVocalGeneration?: {
+    available: boolean;
+    running: boolean;
+    endpoint: string;
+    device: string;
+    cudaAvailable: boolean;
+    gpuName: string | null;
+    models: Record<string, string>;
+    missingRequirements: string[];
   };
   musicGeneration: {
-    activeProvider: 'stability_audio' | 'replicate_musicgen' | 'elevenlabs_music' | 'clout_dsp_studio';
+    activeProvider: string;
     configuredExternalProviders: string[];
     commercialUseReady: boolean;
     fallbackActive: boolean;
+    missingExternalDependencies?: string[];
   };
   voiceSynthesis: {
-    activeProvider: 'elevenlabs_voice' | 'authorized_vocal_dsp';
+    activeProvider: string;
     voiceCloningAvailable: boolean;
     consentRequired: boolean;
     impersonationBlocked: boolean;

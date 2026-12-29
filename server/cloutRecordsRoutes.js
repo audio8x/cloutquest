@@ -187,13 +187,13 @@ function decodeBase64AudioToFile(dataUrlOrBase64, outPath) {
   const b64 = commaIdx >= 0 ? raw.slice(commaIdx + 1) : raw;
   const buf = Buffer.from(b64, 'base64');
   if (buf.length < 256) throw new Error('Uploaded audio file is too small or corrupted.');
-  if (buf.length > 28 * 1024 * 1024) throw new Error('Audio file exceeds the 28 MB studio upload limit.');
+  if (buf.length > 38 * 1024 * 1024) throw new Error('Audio file exceeds the 38 MB studio upload limit.');
   fs.writeFileSync(outPath, buf);
   return buf.length;
 }
 
 export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotification, grantXpAndBadges }) {
-  const bigJson = express.json({ limit: '38mb' });
+  const bigJson = express.json({ limit: '56mb' });
 
   async function resolveUserIdentity(req) {
     const uid = req.user.uid;
@@ -214,9 +214,9 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
     return { uid, displayName, handle, avatarUrl };
   }
 
-  // 1. Provider transparency & server DSP status
-  app.get('/api/records/providers', (_req, res) => {
-    res.json(getProviderStatus());
+  // 1. Provider transparency & live AI Vocal Worker status
+  app.get('/api/records/providers', async (_req, res) => {
+    res.json(await getProviderStatus());
   });
 
   // 2. Wallet, free allowance, rewarded ads & authorized upgrades
@@ -326,6 +326,7 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
         autoDetectKey = true,
         vocalStyle = 'Melodic Flow',
         presetId = 'melodic_rap',
+        voiceConsentGranted = false,
         fxSettings = {},
         vocalAudioBase64,
         vocalFileExt = 'wav',
@@ -339,13 +340,31 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
         return res.status(400).json({ error: 'Step 1 requires a song title (at least 2 characters).' });
       }
       if (cleanLyrics.length < 8) {
-        return res.status(400).json({ error: 'Step 2 requires original lyrics before generating songs.' });
+        return res.status(400).json({ error: 'Step 2 requires original lyrics so the AI can generate new vocal performances.' });
       }
       if (!VALID_GENRES.includes(genre)) {
         return res.status(400).json({ error: 'Select one of the 15 supported Clout Records genres.' });
       }
       if (!vocalAudioBase64 || typeof vocalAudioBase64 !== 'string') {
-        return res.status(400).json({ error: 'Step 5 requires a recorded or imported vocal performance.' });
+        return res.status(400).json({ error: 'Step 5 requires a voice reference recording of your own voice.' });
+      }
+
+      const activeVoiceProfile = state.voiceProfiles[req.user.uid];
+      const hasConsent = voiceConsentGranted === true || Boolean(activeVoiceProfile?.consentGranted && activeVoiceProfile?.status === 'active');
+      if (!hasConsent) {
+        return res.status(403).json({
+          error: 'Explicit voice owner consent is required before Clout Records can replicate your voice to sing/rap your lyrics.',
+        });
+      }
+
+      // Check AI Vocal Worker readiness upfront — NEVER fake success or fall back to raw vocal overlays!
+      const providerStatus = await getProviderStatus();
+      if (!providerStatus.aiVocalGeneration?.available) {
+        const missing = (providerStatus.aiVocalGeneration?.missingRequirements || []).join(' | ');
+        return res.status(503).json({
+          error: `AI Vocal Generation Engine is not ready. Missing requirements: ${missing || 'Configure CLOUT_AI_WORKER_URL or install ai-worker open-source models.'}`,
+          missingRequirements: providerStatus.aiVocalGeneration?.missingRequirements || [],
+        });
       }
 
       const creditRes = consumeGenerationCredit(req.user.uid);
@@ -360,7 +379,7 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
       fs.mkdirSync(songDir, { recursive: true });
 
       const safeExt = String(vocalFileExt || 'wav').replace(/[^a-z0-9]/gi, '').slice(0, 6) || 'wav';
-      const vocalFilePath = path.join(songDir, `input_vocal.${safeExt}`);
+      const vocalFilePath = path.join(songDir, `input_voice_ref.${safeExt}`);
       decodeBase64AudioToFile(vocalAudioBase64, vocalFilePath);
 
       let customBeatPath = null;
@@ -371,20 +390,27 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
       }
 
       const safeFx = {
-        autotuneIntensity: Math.max(0, Math.min(100, Number(fxSettings.autotuneIntensity ?? 75))),
-        retuneSpeedMs: Math.max(0, Math.min(120, Number(fxSettings.retuneSpeedMs ?? 16))),
+        autotuneIntensity: Math.max(0, Math.min(100, Number(fxSettings.autotuneIntensity ?? 78))),
+        retuneSpeedMs: Math.max(0, Math.min(120, Number(fxSettings.retuneSpeedMs ?? 12))),
+        vocalEnergy: Math.max(0, Math.min(100, Number(fxSettings.vocalEnergy ?? 72))),
+        melodyComplexity: Math.max(0, Math.min(100, Number(fxSettings.melodyComplexity ?? 65))),
+        vocalClarity: Math.max(0, Math.min(100, Number(fxSettings.vocalClarity ?? 76))),
+        harmonyIntensity: Math.max(0, Math.min(100, Number(fxSettings.harmonyIntensity ?? fxSettings.harmoniesMix ?? 48))),
         noiseReduction: Math.max(0, Math.min(100, Number(fxSettings.noiseReduction ?? 64))),
         eqLowDb: Math.max(-8, Math.min(8, Number(fxSettings.eqLowDb ?? 0))),
         eqMidDb: Math.max(-8, Math.min(8, Number(fxSettings.eqMidDb ?? 2))),
         eqHighDb: Math.max(-8, Math.min(8, Number(fxSettings.eqHighDb ?? 3))),
         compression: Math.max(0, Math.min(100, Number(fxSettings.compression ?? 72))),
         deEsser: Math.max(0, Math.min(100, Number(fxSettings.deEsser ?? 58))),
-        reverbMix: Math.max(0, Math.min(100, Number(fxSettings.reverbMix ?? 34))),
-        delayMix: Math.max(0, Math.min(100, Number(fxSettings.delayMix ?? 24))),
-        vocalDoubling: Math.max(0, Math.min(100, Number(fxSettings.vocalDoubling ?? 40))),
-        harmoniesMix: Math.max(0, Math.min(100, Number(fxSettings.harmoniesMix ?? 34))),
-        stereoWidth: Math.max(0, Math.min(100, Number(fxSettings.stereoWidth ?? 62))),
+        saturation: fxSettings.saturation != null ? Math.max(0, Math.min(100, Number(fxSettings.saturation))) : undefined,
+        reverbMix: Math.max(0, Math.min(100, Number(fxSettings.reverbMix ?? 36))),
+        delayMix: Math.max(0, Math.min(100, Number(fxSettings.delayMix ?? 26))),
+        vocalDoubling: Math.max(0, Math.min(100, Number(fxSettings.vocalDoubling ?? 44))),
+        harmoniesMix: Math.max(0, Math.min(100, Number(fxSettings.harmonyIntensity ?? fxSettings.harmoniesMix ?? 48))),
+        stereoWidth: Math.max(0, Math.min(100, Number(fxSettings.stereoWidth ?? 64))),
         pitchShiftSemitones: Math.max(-6, Math.min(6, Number(fxSettings.pitchShiftSemitones ?? 0))),
+        vocalVolume: Math.max(10, Math.min(160, Number(fxSettings.vocalVolume ?? 100))),
+        instrumentalVolume: Math.max(10, Math.min(160, Number(fxSettings.instrumentalVolume ?? 100))),
         autoAiMix: Boolean(fxSettings.autoAiMix ?? true),
       };
 
@@ -395,15 +421,15 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
         status: 'queued',
         stage: 'queued',
         progress: 4,
-        message: 'Queued in Clout Records mastering engine...',
-        logs: ['Job created and vocal audio verified.'],
+        message: 'Queued in Clout Records AI Vocal Generation pipeline...',
+        logs: ['Voice reference & consent verified. Connecting to AI vocal synthesis worker...'],
         songId,
         createdAt: now,
         updatedAt: now,
       };
       jobs.set(jobId, jobRecord);
 
-      // Launch real asynchronous background job!
+      // Launch real asynchronous background AI vocal generation job!
       setImmediate(async () => {
         jobRecord.status = 'running';
         try {
@@ -412,6 +438,7 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
             vocalFilePath,
             customBeatPath,
             title: cleanTitle,
+            lyrics: cleanLyrics,
             artistHandle: identity.handle,
             genre,
             mood: String(mood).slice(0, 60),
@@ -419,6 +446,7 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
             requestedKey: String(musicalKey).slice(0, 4),
             requestedScale: musicalScale === 'major' ? 'major' : 'minor',
             autoDetectKey: Boolean(autoDetectKey),
+            voiceConsentGranted: true,
             fx: safeFx,
             onProgress: (stage, progress, message) => {
               jobRecord.stage = stage;
@@ -439,13 +467,15 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
             lyrics: cleanLyrics,
             genre,
             mood: String(mood).slice(0, 60),
-            bpm: Math.max(60, Math.min(200, Number(bpm) || 132)),
+            bpm: result.bpm || Math.max(60, Math.min(200, Number(bpm) || 132)),
             musicalKey: result.musicalKey,
             musicalScale: result.musicalScale,
             vocalStyle: String(vocalStyle).slice(0, 60),
             presetId: String(presetId).slice(0, 40),
             fxSettings: safeFx,
             vocalAnalysis: result.vocalAnalysis,
+            instrumentalAnalysis: result.instrumentalAnalysis || undefined,
+            songStructure: result.songStructure || undefined,
             versions: result.versions,
             publishedVersionIndex: null,
             visibility: 'private',
@@ -463,8 +493,8 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
           jobRecord.status = 'completed';
           jobRecord.stage = 'completed';
           jobRecord.progress = 100;
-          jobRecord.message = 'All 3 mastered songs, MP3/WAV exports & stems are ready!';
-          jobRecord.logs.push('Completed 3 unique mastered versions.');
+          jobRecord.message = 'All 3 mastered songs, WAV/MP3 exports & stems are ready!';
+          jobRecord.logs.push('Completed 3 genuinely distinct mastered versions.');
           jobRecord.song = song;
           jobRecord.updatedAt = new Date().toISOString();
 
@@ -623,6 +653,7 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
     res.setHeader('Content-Type', resolved.mimeType);
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     if (forceDownload) {
       res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
     } else {
@@ -639,13 +670,22 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
           res.status(206);
           res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
           res.setHeader('Content-Length', String(end - start + 1));
-          return fs.createReadStream(resolved.filePath, { start, end }).pipe(res);
+          if (req.method === 'HEAD') return res.end();
+          const stream = fs.createReadStream(resolved.filePath, { start, end });
+          res.on('close', () => stream.destroy());
+          return stream.pipe(res);
         }
+        res.status(416);
+        res.setHeader('Content-Range', `bytes */${total}`);
+        return res.end();
       }
     }
 
     res.setHeader('Content-Length', String(total));
-    return fs.createReadStream(resolved.filePath).pipe(res);
+    if (req.method === 'HEAD') return res.end();
+    const stream = fs.createReadStream(resolved.filePath);
+    res.on('close', () => stream.destroy());
+    return stream.pipe(res);
   });
 
   // 6. AI Voice Authorization Profile (Explicit Consent + Anti-Impersonation + Permanent Delete)
