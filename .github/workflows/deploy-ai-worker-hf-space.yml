@@ -77,8 +77,12 @@ jobs:
           import sys
           from huggingface_hub import HfApi
 
-          api = HfApi(token=os.environ["HF_TOKEN"])
-          who = api.whoami()
+          token = os.environ["HF_TOKEN"].strip().strip('"').strip("'")
+          if not token.startswith("hf_"):
+              print("::error::HF_TOKEN does not start with 'hf_'. Make sure you copied the full secret token value (not the token name) from https://huggingface.co/settings/tokens.")
+              sys.exit(1)
+          api = HfApi(token=token)
+          who = api.whoami(token=token)
           username = who.get("name")
           is_pro = bool(who.get("isPro"))
           print(f"Authenticated Hugging Face user: {username} (isPro={is_pro})")
