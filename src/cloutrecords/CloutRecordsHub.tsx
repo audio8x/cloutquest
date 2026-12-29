@@ -260,9 +260,85 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
     void refreshAllData();
   }, [refreshAllData]);
 
-  // Poll active background generation job until completed/failed (with failure recovery so it never gets stuck!)
+  // Live elapsed timer tick while a generation job is active
+  const [elapsedClockSec, setElapsedClockSec] = useState(0);
   useEffect(() => {
-    if (!activeJob || activeJob.jobId === 'uploading' || activeJob.status === 'completed' || activeJob.status === 'failed') return;
+    if (!activeJob || !['queued', 'running'].includes(activeJob.status)) return;
+    const startMs = Date.parse(activeJob.startedAt || activeJob.createdAt || '') || Date.now();
+    const tick = () => setElapsedClockSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    tick();
+    const t = window.setInterval(tick, 1000);
+    return () => window.clearInterval(t);
+  }, [activeJob?.jobId, activeJob?.status, activeJob?.startedAt, activeJob?.createdAt]);
+
+  // Resume active background job automatically if the user leaves the studio and comes back
+  useEffect(() => {
+    if (!currentUserId) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await apiRequest<{ job: GenerationJobStatus | null }>('/api/records/jobs/active').catch(() => null);
+        if (cancelled || !res?.job) return;
+        const serverJob = res.job;
+        if (serverJob.status === 'queued' || serverJob.status === 'running') {
+          setActiveJob(serverJob);
+          if (serverJob.song) setGeneratedSong(serverJob.song);
+          setWizardStep(7);
+        } else if (serverJob.status === 'completed' && serverJob.song) {
+          const savedJobId = window.localStorage.getItem('clout_records_active_job_id');
+          if (savedJobId === serverJob.jobId) {
+            setActiveJob(serverJob);
+            setGeneratedSong(serverJob.song);
+            setWizardStep(7);
+            window.localStorage.removeItem('clout_records_active_job_id');
+          }
+        }
+      } catch {
+        // ignore
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUserId]);
+
+  const handleCancelGeneration = async () => {
+    if (!activeJob || !['queued', 'running'].includes(activeJob.status)) return;
+    if (activeJob.jobId === 'uploading') {
+      setActiveJob((prev) =>
+        prev ? { ...prev, status: 'cancelled', stage: 'cancelled', message: 'Upload cancelled.' } : null
+      );
+      return;
+    }
+    try {
+      const res = await apiRequest<{ job?: GenerationJobStatus }>(`/api/records/jobs/${activeJob.jobId}/cancel`, {
+        method: 'POST',
+      });
+      if (res.job) setActiveJob(res.job);
+      window.localStorage.removeItem('clout_records_active_job_id');
+      onNotify('Song generation cancelled.');
+      void refreshAllData();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to cancel generation.', true);
+    }
+  };
+
+  // Poll active background generation job until completed/failed/cancelled (with progressive song updates!)
+  useEffect(() => {
+    if (
+      !activeJob ||
+      activeJob.jobId === 'uploading' ||
+      activeJob.status === 'completed' ||
+      activeJob.status === 'failed' ||
+      activeJob.status === 'cancelled'
+    ) {
+      return;
+    }
+    try {
+      window.localStorage.setItem('clout_records_active_job_id', activeJob.jobId);
+    } catch {
+      // ignore storage quota errors
+    }
     let consecutiveErrors = 0;
     let cancelled = false;
     const poll = async () => {
@@ -272,12 +348,19 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
         consecutiveErrors = 0;
         if (res.job) {
           setActiveJob(res.job);
-          if (res.job.status === 'completed' && res.job.song) {
+          if (res.job.song && res.job.song.versions?.length > 0) {
             setGeneratedSong(res.job.song);
+          }
+          if (res.job.status === 'completed' && res.job.song) {
+            window.localStorage.removeItem('clout_records_active_job_id');
             onNotify(`3 genuinely distinct mastered versions of "${res.job.song.title}" are ready to play & download!`);
             void refreshAllData();
           } else if (res.job.status === 'failed') {
+            window.localStorage.removeItem('clout_records_active_job_id');
             onNotify(res.job.error || 'Song generation failed.', true);
+            void refreshAllData();
+          } else if (res.job.status === 'cancelled') {
+            window.localStorage.removeItem('clout_records_active_job_id');
             void refreshAllData();
           }
         }
@@ -292,8 +375,8 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                   ...prev,
                   status: 'failed',
                   stage: 'failed',
-                  error: `${msg} Please tap Retry to restart generation.`,
-                  message: `${msg} Please tap Retry to restart generation.`,
+                  error: `${msg} Please tap Retry Generation to restart.`,
+                  message: `${msg} Please tap Retry Generation to restart.`,
                 }
               : null
           );
@@ -303,7 +386,7 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
     };
     const timer = window.setInterval(() => {
       void poll();
-    }, 850);
+    }, 1400);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -1386,53 +1469,89 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
           {/* STEP 7: REAL BACKGROUND JOB PROGRESS + 3 COMPLETED DOWNLOADABLE SONGS */}
           {wizardStep === 7 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              {activeJob && activeJob.status !== 'completed' && (
-                <div className="cq-card" style={{ padding: 20, borderColor: activeJob.status === 'failed' ? '#ff4d6d' : '#00e5ff' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                    <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.18rem' }}>
-                      {activeJob.status === 'failed' ? 'Generation Error' : 'Mastering Your 3 Unique Songs...'}
-                    </h2>
-                    <span className="cq-pill blue">{activeJob.progress}%</span>
-                  </div>
-                  <div style={{ height: 12, borderRadius: 999, background: 'rgba(255,255,255,0.08)', overflow: 'hidden', marginBottom: 10 }}>
-                    <div
-                      style={{
-                        width: `${activeJob.progress}%`,
-                        height: '100%',
-                        background: activeJob.status === 'failed'
-                          ? '#ff4d6d'
-                          : 'linear-gradient(90deg, #a855f7, #00e5ff, #f5c542)',
-                        transition: 'width 0.35s ease',
-                      }}
-                    />
-                  </div>
-                  <div style={{ fontSize: '0.86rem', color: activeJob.status === 'failed' ? '#ff4d6d' : 'var(--text-primary)', marginBottom: 8 }}>
-                    {activeJob.message}
-                  </div>
-                  <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)', display: 'flex', flexDirection: 'column', gap: 3 }}>
-                    {activeJob.logs.slice(-5).map((line, i) => (
-                      <div key={i}>• {line}</div>
-                    ))}
-                  </div>
-                  {activeJob.status === 'failed' && (
-                    <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-                      <button type="button" className="btn-gold" onClick={() => void handleGenerateThreeSongs()}>
-                        Retry Generation
-                      </button>
-                      <button type="button" className="btn-ghost" onClick={() => setWizardStep(5)}>
-                        Back to Vocals
-                      </button>
+              {activeJob && activeJob.status !== 'completed' && (() => {
+                const isError = activeJob.status === 'failed';
+                const isCancelled = activeJob.status === 'cancelled';
+                const isActive = activeJob.status === 'queued' || activeJob.status === 'running';
+                const secs = isActive ? Math.max(elapsedClockSec, activeJob.elapsedSec || 0) : (activeJob.elapsedSec || 0);
+                const mins = Math.floor(secs / 60);
+                const remSecs = String(secs % 60).padStart(2, '0');
+                const stageLabel = String(activeJob.stage || 'running').replace(/_/g, ' ').toUpperCase();
+                const uniqueLogs = (activeJob.logs || []).filter((line, idx, arr) => idx === 0 || line !== arr[idx - 1]).slice(-6);
+                return (
+                  <div className="cq-card" style={{ padding: 20, borderColor: isError ? '#ff4d6d' : isCancelled ? '#f5c542' : '#00e5ff' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+                      <div>
+                        <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.18rem' }}>
+                          {isError ? 'Generation Error' : isCancelled ? 'Generation Cancelled' : 'Generating Your 3 Unique AI Songs...'}
+                        </h2>
+                        <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: 2 }}>
+                          Stage: <strong>{stageLabel}</strong> • Elapsed: <strong>{mins}:{remSecs}</strong>
+                          {typeof activeJob.completedVersions === 'number' && activeJob.completedVersions > 0
+                            ? ` • ${activeJob.completedVersions}/3 songs saved`
+                            : ''}
+                        </div>
+                      </div>
+                      <span className="cq-pill blue">{activeJob.progress}%</span>
                     </div>
-                  )}
-                </div>
-              )}
+                    <div style={{ height: 12, borderRadius: 999, background: 'rgba(255,255,255,0.08)', overflow: 'hidden', marginBottom: 10 }}>
+                      <div
+                        style={{
+                          width: `${activeJob.progress}%`,
+                          height: '100%',
+                          background: isError
+                            ? '#ff4d6d'
+                            : isCancelled
+                            ? '#f5c542'
+                            : 'linear-gradient(90deg, #a855f7, #00e5ff, #f5c542)',
+                          transition: 'width 0.35s ease',
+                        }}
+                      />
+                    </div>
+                    <div style={{ fontSize: '0.86rem', color: isError ? '#ff4d6d' : 'var(--text-primary)', marginBottom: 8 }}>
+                      {activeJob.message}
+                    </div>
+                    <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)', display: 'flex', flexDirection: 'column', gap: 3 }}>
+                      {uniqueLogs.map((line, i) => (
+                        <div key={i}>• {line}</div>
+                      ))}
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12 }}>
+                      {isActive && (
+                        <button type="button" className="btn-danger" onClick={() => void handleCancelGeneration()}>
+                          Cancel Generation
+                        </button>
+                      )}
+                      {(isError || isCancelled) && (
+                        <>
+                          <button type="button" className="btn-gold" onClick={() => void handleGenerateThreeSongs()}>
+                            Retry Generation
+                          </button>
+                          <button type="button" className="btn-ghost" onClick={() => setWizardStep(5)}>
+                            Back to Vocals
+                          </button>
+                        </>
+                      )}
+                    </div>
+                    {isActive && (
+                      <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: 8 }}>
+                        You can leave Clout Records and return anytime — each song is saved automatically as soon as it finishes.
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {generatedSong && (
                 <>
                   <div className="cq-card" style={{ padding: 16, borderColor: 'rgba(34,197,94,0.45)' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
                       <div>
-                        <span className="cq-pill gold" style={{ marginBottom: 4 }}>3 MASTERED VERSIONS READY</span>
+                        <span className="cq-pill gold" style={{ marginBottom: 4 }}>
+                          {generatedSong.versions.length >= 3
+                            ? '3 MASTERED VERSIONS READY'
+                            : `${generatedSong.versions.length}/3 MASTERED VERSIONS READY (MORE GENERATING...)`}
+                        </span>
                         <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.3rem' }}>{generatedSong.title}</h2>
                         <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: 2 }}>
                           Genre: {generatedSong.genre} • Locked Key: <strong>{generatedSong.musicalKey} {generatedSong.musicalScale}</strong> • {generatedSong.bpm} BPM

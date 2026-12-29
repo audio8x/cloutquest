@@ -64,7 +64,22 @@ _whisper_model: Any = None
 
 _jobs_lock = threading.Lock()
 _jobs: dict[str, dict[str, Any]] = {}
+_voice_profile_cache: dict[str, Any] = {}  # sha256 -> VoiceReferenceProfile (max 6 entries)
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clout-ai-job")
+
+
+def _get_cached_voice_profile(engine: CloutAiVocalEngine, ref_path: str):
+    import hashlib
+
+    h = hashlib.sha256(Path(ref_path).read_bytes()).hexdigest()
+    cached = _voice_profile_cache.get(h)
+    if cached is not None:
+        return cached
+    vp = engine.analyze_voice_reference(ref_path)
+    if len(_voice_profile_cache) >= 6:
+        _voice_profile_cache.pop(next(iter(_voice_profile_cache)))
+    _voice_profile_cache[h] = vp
+    return vp
 
 
 def _get_expected_token() -> str:
@@ -109,7 +124,7 @@ def _cleanup_expired_jobs() -> None:
     with _jobs_lock:
         for jid, job in list(_jobs.items()):
             updated = float(job.get("_updatedAt", now))
-            if job.get("status") in ("completed", "failed") and (now - updated) > JOB_TTL_SEC:
+            if job.get("status") in ("completed", "failed", "cancelled") and (now - updated) > JOB_TTL_SEC:
                 to_remove.append((jid, job.get("_workDir")))
                 _jobs.pop(jid, None)
     for _jid, wdir in to_remove:
@@ -217,7 +232,7 @@ def _build_health_payload() -> dict[str, Any]:
         "models": {
             "lyricVocalGenerator": "Kokoro-82M v1.0 ONNX (Apache 2.0)",
             "voiceCloning": "OpenVoice v2 ToneColorConverter (MIT)",
-            "singingVocoder": "PyWORLD 48kHz Studio Vocoder (MIT)",
+            "singingVocoder": "PyWORLD 24kHz->48kHz Studio Vocoder (MIT)",
             "optionalGpuSinging": "ACE-Step 1.5 (MIT) via ACESTEP_API_URL",
         },
         "error": err,
@@ -242,22 +257,35 @@ def _execute_remote_job(job_id: str, req: RemoteJobRequest, work_dir: str, ref_p
                 job.update(fields)
                 job["_updatedAt"] = time.time()
 
+    def is_cancelled() -> bool:
+        with _jobs_lock:
+            job = _jobs.get(job_id)
+            return job is None or bool(job.get("_cancelRequested"))
+
     try:
+        if is_cancelled():
+            update(status="cancelled", stage="cancelled", message="Cancelled before start.")
+            return
+
         update(
             status="running",
             stage="analyzing_voice",
             progress=10,
-            message="Loading AI vocal models & extracting 256-dim speaker tone embedding from voice reference...",
+            message="Extracting 256-dim speaker tone embedding from voice reference...",
         )
         with _infer_lock:
+            if is_cancelled():
+                update(status="cancelled", stage="cancelled", message="Generation cancelled by user.")
+                return
+
             engine = get_engine()
-            voice_profile = engine.analyze_voice_reference(ref_path)
+            voice_profile = _get_cached_voice_profile(engine, ref_path)
             vp_summary = _voice_profile_summary(voice_profile)
             update(
                 stage="generating_vocals",
-                progress=22,
+                progress=18,
                 voiceReferenceAnalysis=vp_summary,
-                message="Voice reference analyzed. Synthesizing brand-new AI vocal performances from your lyrics...",
+                message="Voice profile ready. Synthesizing new AI vocal performance from lyrics...",
             )
 
             v_indices = [int(v) for v in (req.versionIndices or [1, 2, 3]) if int(v) in (1, 2, 3)]
@@ -269,12 +297,22 @@ def _execute_remote_job(job_id: str, req: RemoteJobRequest, work_dir: str, ref_p
             total_v = len(v_indices)
 
             for idx, v_idx in enumerate(v_indices):
-                pct_start = 24 + int((idx / total_v) * 68)
-                update(
-                    stage=f"generating_version_{v_idx}",
-                    progress=pct_start,
-                    message=f"Generating Song {v_idx}/{total_v} — new AI melody, cadence, harmonies & cloned voice...",
-                )
+                if is_cancelled():
+                    update(status="cancelled", stage="cancelled", message="Generation cancelled by user.")
+                    return
+
+                v_base_pct = 20 + int((idx / total_v) * 74)
+                v_span_pct = max(10, int((1 / total_v) * 70))
+
+                def on_line(line_num: int, total_lines: int, section_label: str) -> None:
+                    frac = line_num / max(1, total_lines)
+                    pct = min(94, v_base_pct + int(frac * v_span_pct))
+                    update(
+                        stage=f"generating_version_{v_idx}",
+                        progress=pct,
+                        message=f"Song {v_idx}/3 — synthesizing line {line_num}/{total_lines} ({section_label})...",
+                    )
+
                 v_out_dir = os.path.join(work_dir, f"ai_v{v_idx}")
                 res = engine.generate_version_vocals(
                     version_index=v_idx,
@@ -288,8 +326,14 @@ def _execute_remote_job(job_id: str, req: RemoteJobRequest, work_dir: str, ref_p
                     controls=req.controls,
                     output_dir=v_out_dir,
                     seed_str=req.seed,
+                    on_line_progress=on_line,
+                    should_cancel=is_cancelled,
                 )
 
+                update(
+                    progress=min(96, v_base_pct + v_span_pct),
+                    message=f"Song {v_idx}/3 — packing lossless 48 kHz 24-bit FLAC stems...",
+                )
                 stems_meta: dict[str, dict[str, Any]] = {}
                 for stem_key, path_key in (
                     ("lead", "leadWavPath"),
@@ -314,16 +358,15 @@ def _execute_remote_job(job_id: str, req: RemoteJobRequest, work_dir: str, ref_p
                 public_ver["stems"] = stems_meta
                 versions_out.append(public_ver)
 
-                pct_done = 24 + int(((idx + 1) / total_v) * 72)
+                gc.collect()
                 update(
-                    progress=min(96, pct_done),
+                    progress=min(98, 20 + int(((idx + 1) / total_v) * 76)),
                     completedVersions=len(versions_out),
                     versions=list(versions_out),
                     _stemFiles=dict(stem_files),
-                    message=f"Completed AI vocals for Song {v_idx}/{total_v} (lossless 48 kHz 24-bit stems ready).",
+                    message=f"Song {v_idx}/3 vocals complete — lossless 48 kHz 24-bit stems ready.",
                 )
 
-            gc.collect()
             update(
                 status="completed",
                 stage="completed",
@@ -331,9 +374,12 @@ def _execute_remote_job(job_id: str, req: RemoteJobRequest, work_dir: str, ref_p
                 voiceReferenceAnalysis=vp_summary,
                 versions=versions_out,
                 _stemFiles=stem_files,
-                message=f"Generated {len(versions_out)} unique AI vocal performances in your cloned voice.",
+                message=f"Completed {len(versions_out)} AI vocal performance(s).",
             )
     except Exception as exc:
+        if is_cancelled():
+            update(status="cancelled", stage="cancelled", message="Generation cancelled by user.")
+            return
         traceback.print_exc()
         update(
             status="failed",
@@ -428,12 +474,16 @@ def download_remote_stem(job_id: str, stem_id: str):
 
 @app.delete("/v2/jobs/{job_id}", dependencies=[Depends(require_worker_auth)])
 def delete_remote_job(job_id: str):
+    wdir = None
     with _jobs_lock:
-        job = _jobs.pop(job_id, None)
-    if job:
-        wdir = job.get("_workDir")
-        if wdir and os.path.isdir(wdir):
-            shutil.rmtree(wdir, ignore_errors=True)
+        job = _jobs.get(job_id)
+        if job:
+            job["_cancelRequested"] = True
+            if job.get("status") not in ("running", "queued"):
+                _jobs.pop(job_id, None)
+                wdir = job.get("_workDir")
+    if wdir and os.path.isdir(wdir):
+        shutil.rmtree(wdir, ignore_errors=True)
     return {"ok": True, "deleted": bool(job)}
 
 

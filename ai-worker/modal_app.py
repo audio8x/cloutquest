@@ -66,7 +66,7 @@ elif os.environ.get("CLOUT_AI_WORKER_TOKEN"):
 
 @app.function(
     image=worker_image,
-    cpu=2.0,
+    cpu=4.0,
     memory=4096,
     gpu=MODAL_GPU,
     timeout=600,
@@ -82,8 +82,8 @@ def fastapi_app():
     if "/app" not in sys.path:
         sys.path.insert(0, "/app")
     os.environ.setdefault("CLOUT_AI_MODELS_DIR", "/app/models")
-    os.environ.setdefault("OMP_NUM_THREADS", "2")
-    os.environ.setdefault("MKL_NUM_THREADS", "2")
+    os.environ.setdefault("OMP_NUM_THREADS", "4")
+    os.environ.setdefault("MKL_NUM_THREADS", "4")
 
     import server as worker_server
 

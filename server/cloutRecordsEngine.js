@@ -1228,6 +1228,8 @@ export async function runFullSongGenerationPipeline({
   voiceConsentGranted = false,
   fx,
   onProgress,
+  onVersionComplete,
+  shouldCancel,
 }) {
   if (!voiceConsentGranted) {
     throw new Error(
@@ -1242,8 +1244,9 @@ export async function runFullSongGenerationPipeline({
 
   onProgress?.('analyzing_vocals', 8, 'Verifying AI Vocal Generation Worker (Kokoro-82M + OpenVoice v2 + PyWORLD)...');
   await ensureAiVocalWorkerReady({ onProgress, waitForColdStart: true });
+  if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
 
-  onProgress?.('analyzing_vocals', 14, 'Decoding voice reference recording & analyzing selected instrumental BPM and key...');
+  onProgress?.('analyzing_vocals', 12, 'Decoding voice reference recording & analyzing instrumental BPM and key...');
   const songDir = path.join(RECORDS_STORAGE_DIR, songId);
   fs.mkdirSync(songDir, { recursive: true });
 
@@ -1301,48 +1304,15 @@ export async function runFullSongGenerationPipeline({
     ? (instrumentalAnalysis?.detectedScale || requestedScale || 'minor')
     : (requestedScale || instrumentalAnalysis?.detectedScale || 'minor');
 
-  // STEP 2: GENUINE NEURAL AI VOCAL GENERATION (3 completely different performances of submitted lyrics!)
-  onProgress?.(
-    'pitch_correction',
-    26,
-    `Extracting voice reference embedding & generating 3 NEW AI vocal performances of your lyrics in ${musicalKey} ${musicalScale} (${resolvedBpm} BPM)...`
-  );
-
-  const aiWorkerResult = await generateAiVocalsViaWorker(
-    {
-      referenceVocalPath: savedVoiceRefPath,
-      lyrics,
-      bpm: resolvedBpm,
-      musicalKey,
-      musicalScale,
-      firstBeatSec,
-      genre,
-      versionIndices: [1, 2, 3],
-      outputDir: songDir,
-      seed: `${songId}-${title}`,
-      voiceConsentGranted: true,
-      controls: {
-        autotuneIntensity: fx.autotuneIntensity ?? 78,
-        vocalEnergy: fx.vocalEnergy ?? 72,
-        melodyComplexity: fx.melodyComplexity ?? 65,
-        vocalClarity: fx.vocalClarity ?? 76,
-        harmonyIntensity: fx.harmonyIntensity ?? fx.harmoniesMix ?? 48,
-      },
-    },
-    { onProgress }
-  );
-
-  const vRefInfo = aiWorkerResult.voiceReferenceAnalysis || {};
   const refStats = measureActiveAudioStats(refMono, SAMPLE_RATE);
-
-  const vocalAnalysis = {
+  let vocalAnalysis = {
     detectedKey: musicalKey,
     detectedScale: musicalScale,
     keyConfidence: instrumentalAnalysis?.keyConfidence || 0.9,
-    medianPitchHz: Number(vRefInfo.medianPitchHz || 150),
-    minPitchHz: Number(vRefInfo.minPitchHz || 110),
-    maxPitchHz: Number(vRefInfo.maxPitchHz || 220),
-    registerLabel: vRefInfo.registerLabel || 'Analyzed Voice Reference',
+    medianPitchHz: 150,
+    minPitchHz: 110,
+    maxPitchHz: 220,
+    registerLabel: 'Analyzed Voice Reference',
     voicedRatio: 0.85,
     peakDb: refStats.peakDb,
     rmsDb: refStats.activeRmsDb,
@@ -1351,50 +1321,121 @@ export async function runFullSongGenerationPipeline({
     rawReferenceReusedAsOutput: false,
   };
 
+  let songStructure = {
+    sections: [],
+    hasChorusOrHook: false,
+    totalWordCount: 0,
+  };
+
   const versions = [];
-  const stageMeta = [
-    { stage: 'generating_version_1', pct: 54, label: VERSION_SPECS[0].versionLabel },
-    { stage: 'generating_version_2', pct: 72, label: VERSION_SPECS[1].versionLabel },
-    { stage: 'generating_version_3', pct: 88, label: VERSION_SPECS[2].versionLabel },
+  const versionPlan = [
+    { vIdx: 1, stage: 'generating_version_1', aiBase: 15, aiSpan: 22, masterPct: 39, label: VERSION_SPECS[0].versionLabel },
+    { vIdx: 2, stage: 'generating_version_2', aiBase: 43, aiSpan: 22, masterPct: 67, label: VERSION_SPECS[1].versionLabel },
+    { vIdx: 3, stage: 'generating_version_3', aiBase: 71, aiSpan: 22, masterPct: 95, label: VERSION_SPECS[2].versionLabel },
   ];
 
-  for (let i = 0; i < 3; i++) {
-    const vIdx = i + 1;
-    const aiVer = aiWorkerResult.versions.find((v) => v.versionIndex === vIdx);
-    if (!aiVer) {
-      throw new Error(`AI Vocal Worker did not return generated vocals for Song ${vIdx}.`);
-    }
+  // STEP 2: SEQUENTIAL 1-SONG-AT-A-TIME AI VOCAL GENERATION + IMMEDIATE STUDIO MASTERING & SAVE
+  for (const plan of versionPlan) {
+    if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
+
     onProgress?.(
-      stageMeta[i].stage,
-      stageMeta[i].pct,
-      `Mixing & mastering Song ${vIdx} (${stageMeta[i].label}) at 48 kHz / 24-bit WAV + 320 kbps MP3...`
+      plan.stage,
+      plan.aiBase,
+      `Song ${plan.vIdx}/3 (${plan.label}) — synthesizing new AI vocals in ${musicalKey} ${musicalScale} (${resolvedBpm} BPM)...`
     );
-    versions.push(
-      await masterGeneratedAiVersion({
-        songId,
-        versionIndex: vIdx,
-        aiVersionResult: aiVer,
-        customBeatPath: savedBeatPath,
-        title,
-        artistHandle,
-        genre,
-        mood,
+
+    const aiWorkerResult = await generateAiVocalsViaWorker(
+      {
+        referenceVocalPath: savedVoiceRefPath,
+        lyrics,
         bpm: resolvedBpm,
         musicalKey,
         musicalScale,
-        fx,
-      })
+        firstBeatSec,
+        genre,
+        versionIndices: [plan.vIdx],
+        outputDir: songDir,
+        seed: `${songId}-${title}`,
+        voiceConsentGranted: true,
+        controls: {
+          autotuneIntensity: fx.autotuneIntensity ?? 78,
+          vocalEnergy: fx.vocalEnergy ?? 72,
+          melodyComplexity: fx.melodyComplexity ?? 65,
+          vocalClarity: fx.vocalClarity ?? 76,
+          harmonyIntensity: fx.harmonyIntensity ?? fx.harmoniesMix ?? 48,
+        },
+      },
+      {
+        onProgress,
+        shouldCancel,
+        progressBasePct: plan.aiBase,
+        progressSpanPct: plan.aiSpan,
+        stageName: plan.stage,
+      }
     );
+
+    if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
+
+    const vRefInfo = aiWorkerResult.voiceReferenceAnalysis || {};
+    if (vRefInfo.medianPitchHz) {
+      vocalAnalysis = {
+        ...vocalAnalysis,
+        medianPitchHz: Number(vRefInfo.medianPitchHz || vocalAnalysis.medianPitchHz),
+        minPitchHz: Number(vRefInfo.minPitchHz || vocalAnalysis.minPitchHz),
+        maxPitchHz: Number(vRefInfo.maxPitchHz || vocalAnalysis.maxPitchHz),
+        registerLabel: vRefInfo.registerLabel || vocalAnalysis.registerLabel,
+      };
+    }
+
+    const aiVer = aiWorkerResult.versions.find((v) => v.versionIndex === plan.vIdx) || aiWorkerResult.versions[0];
+    if (!aiVer) {
+      throw new Error(`AI Vocal Worker did not return generated vocals for Song ${plan.vIdx}.`);
+    }
+
+    if (songStructure.sections.length === 0 && Array.isArray(aiVer.sections)) {
+      songStructure = {
+        sections: aiVer.sections,
+        hasChorusOrHook: aiVer.sections.some((s) => s.type === 'chorus' || s.type === 'hook'),
+        totalWordCount: aiVer.sections.reduce((a, s) => a + (s.wordCount || 0), 0),
+      };
+    }
+
+    onProgress?.(
+      plan.stage,
+      plan.masterPct,
+      `Mastering Song ${plan.vIdx}/3 (${plan.label}) at 48 kHz / 24-bit WAV + 320 kbps MP3...`
+    );
+
+    const masteredVersion = await masterGeneratedAiVersion({
+      songId,
+      versionIndex: plan.vIdx,
+      aiVersionResult: aiVer,
+      customBeatPath: savedBeatPath,
+      title,
+      artistHandle,
+      genre,
+      mood,
+      bpm: resolvedBpm,
+      musicalKey,
+      musicalScale,
+      fx,
+    });
+
+    versions.push(masteredVersion);
+
+    // Immediately persist & surface this completed song version so the user doesn't have to wait for all 3!
+    onVersionComplete?.(masteredVersion, {
+      vocalAnalysis,
+      instrumentalAnalysis,
+      songStructure,
+      bpm: resolvedBpm,
+      musicalKey,
+      musicalScale,
+      versions: [...versions],
+    });
   }
 
-  const firstSections = aiWorkerResult.versions[0]?.sections || [];
-  const songStructure = {
-    sections: firstSections,
-    hasChorusOrHook: firstSections.some((s) => s.type === 'chorus' || s.type === 'hook'),
-    totalWordCount: firstSections.reduce((a, s) => a + (s.wordCount || 0), 0),
-  };
-
-  onProgress?.('mastering_exports', 97, 'Verified all 3 newly-generated AI vocal songs (48 kHz 24-bit WAV + 320 kbps MP3)!');
+  onProgress?.('mastering_exports', 98, 'Verified all 3 newly-generated AI vocal songs (48 kHz 24-bit WAV + 320 kbps MP3)!');
 
   return {
     vocalAnalysis,

@@ -259,23 +259,31 @@ export interface StudioSongRecord {
 export interface GenerationJobStatus {
   jobId: string;
   ownerUid: string;
-  status: 'queued' | 'running' | 'completed' | 'failed';
+  title?: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
   stage:
     | 'queued'
     | 'analyzing_vocals'
+    | 'analyzing_audio'
+    | 'analyzing_voice'
+    | 'generating_vocals'
     | 'pitch_correction'
     | 'generating_version_1'
     | 'generating_version_2'
     | 'generating_version_3'
     | 'mastering_exports'
     | 'completed'
+    | 'cancelled'
     | 'failed';
   progress: number; // 0..100
+  completedVersions?: number;
   message: string;
   logs: string[];
   songId?: string;
   song?: StudioSongRecord;
   error?: string;
+  startedAt?: string;
+  elapsedSec?: number;
   createdAt: string;
   updatedAt: string;
 }

@@ -294,37 +294,55 @@ async function downloadRemoteStemToFile(url, destPath) {
  *   3. Stream lossless 48 kHz 24-bit FLAC/WAV stems straight to local temp files
  *   4. DELETE /v2/jobs/{jobId} to free remote ephemeral storage
  */
-async function generateAiVocalsRemoteAsync(url, payload, onProgress) {
+async function generateAiVocalsRemoteAsync(url, payload, options = {}) {
+  const {
+    onProgress = null,
+    shouldCancel = null,
+    progressBasePct = 20,
+    progressSpanPct = 24,
+    stageName = 'generating_vocals',
+  } = options;
+
+  if (shouldCancel?.()) {
+    throw new Error('Generation cancelled by user.');
+  }
   if (!payload.referenceVocalPath || !fs.existsSync(payload.referenceVocalPath)) {
     throw new Error('Voice reference WAV file is missing before remote AI worker upload.');
   }
   const refB64 = fs.readFileSync(payload.referenceVocalPath).toString('base64');
 
-  const createRes = await fetch(`${url}/v2/jobs`, {
-    method: 'POST',
-    headers: buildWorkerHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
-      referenceVocalBase64: refB64,
-      referenceFilename: path.basename(payload.referenceVocalPath),
-      lyrics: payload.lyrics,
-      bpm: payload.bpm,
-      musicalKey: payload.musicalKey,
-      musicalScale: payload.musicalScale,
-      firstBeatSec: payload.firstBeatSec,
-      genre: payload.genre,
-      versionIndices: payload.versionIndices || [1, 2, 3],
-      seed: payload.seed || 'clout',
-      voiceConsentGranted: Boolean(payload.voiceConsentGranted),
-      controls: payload.controls || {},
-    }),
-    signal: AbortSignal.timeout(60000),
-  });
+  // Bounded create-job request (max 1 retry on transient 502/503/504 gateway hiccup)
+  let createRes = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
+    createRes = await fetch(`${url}/v2/jobs`, {
+      method: 'POST',
+      headers: buildWorkerHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        referenceVocalBase64: refB64,
+        referenceFilename: path.basename(payload.referenceVocalPath),
+        lyrics: payload.lyrics,
+        bpm: payload.bpm,
+        musicalKey: payload.musicalKey,
+        musicalScale: payload.musicalScale,
+        firstBeatSec: payload.firstBeatSec,
+        genre: payload.genre,
+        versionIndices: payload.versionIndices || [1],
+        seed: payload.seed || 'clout',
+        voiceConsentGranted: Boolean(payload.voiceConsentGranted),
+        controls: payload.controls || {},
+      }),
+      signal: AbortSignal.timeout(60000),
+    });
+    if (createRes.ok || ![502, 503, 504].includes(createRes.status)) break;
+    await new Promise((r) => setTimeout(r, 3000));
+  }
 
-  if (!createRes.ok) {
-    let detail = `HTTP ${createRes.status}`;
+  if (!createRes || !createRes.ok) {
+    let detail = `HTTP ${createRes?.status || 'network_error'}`;
     try {
-      const errJson = await createRes.json();
-      detail = errJson.detail || errJson.error || detail;
+      const errJson = await createRes?.json();
+      detail = errJson?.detail || errJson?.error || detail;
     } catch {
       // ignore
     }
@@ -338,29 +356,64 @@ async function generateAiVocalsRemoteAsync(url, payload, onProgress) {
   }
 
   const startedAt = Date.now();
-  const maxWaitMs = 420000; // Up to 7 minutes for 3 full AI vocal songs on free CPU / ZeroGPU queue
+  const maxWaitMs = 240000; // Bounded 4-minute max per individual song
   let finalJob = null;
+  let consecutivePollFailures = 0;
+  let lastForwardedMessage = '';
+  let lastForwardedPct = -1;
 
   try {
     while (Date.now() - startedAt < maxWaitMs) {
-      await new Promise((r) => setTimeout(r, 2000));
-      const pollRes = await fetch(`${url}/v2/jobs/${encodeURIComponent(jobId)}`, {
-        headers: buildWorkerHeaders(),
-        signal: AbortSignal.timeout(20000),
-      });
-      if (!pollRes.ok) {
-        if (pollRes.status === 401 || pollRes.status === 403 || pollRes.status === 404) {
-          throw new Error(`Remote AI Vocal Worker poll failed (HTTP ${pollRes.status}).`);
-        }
-        continue; // transient 502/503 proxy hiccup
+      if (shouldCancel?.()) {
+        throw new Error('Generation cancelled by user.');
       }
-      const status = await pollRes.json();
-      const workerPct = Number(status.progress || 0);
-      const mappedPct = Math.max(26, Math.min(52, 26 + Math.round((workerPct / 100) * 26)));
-      if (status.message) {
-        onProgress?.('pitch_correction', mappedPct, status.message);
+      await new Promise((r) => setTimeout(r, 1500));
+      if (shouldCancel?.()) {
+        throw new Error('Generation cancelled by user.');
       }
 
+      let pollRes;
+      try {
+        pollRes = await fetch(`${url}/v2/jobs/${encodeURIComponent(jobId)}`, {
+          headers: buildWorkerHeaders(),
+          signal: AbortSignal.timeout(20000),
+        });
+      } catch (pollErr) {
+        consecutivePollFailures += 1;
+        if (consecutivePollFailures >= 5) {
+          throw new Error(`Lost connection to remote AI Vocal Worker during generation: ${pollErr?.message || 'timeout'}`);
+        }
+        continue;
+      }
+
+      if (!pollRes.ok) {
+        if ([401, 403, 404].includes(pollRes.status)) {
+          throw new Error(`Remote AI Vocal Worker poll failed (HTTP ${pollRes.status}).`);
+        }
+        consecutivePollFailures += 1;
+        if (consecutivePollFailures >= 5) {
+          throw new Error(`Remote AI Vocal Worker returned HTTP ${pollRes.status} repeatedly.`);
+        }
+        continue;
+      }
+
+      consecutivePollFailures = 0;
+      const status = await pollRes.json();
+      const workerPct = Math.max(0, Math.min(100, Number(status.progress || 0)));
+      const mappedPct = Math.max(
+        progressBasePct,
+        Math.min(progressBasePct + progressSpanPct, progressBasePct + Math.round((workerPct / 100) * progressSpanPct))
+      );
+
+      if (status.message && (status.message !== lastForwardedMessage || mappedPct !== lastForwardedPct)) {
+        lastForwardedMessage = status.message;
+        lastForwardedPct = mappedPct;
+        onProgress?.(status.stage || stageName, mappedPct, status.message);
+      }
+
+      if (status.status === 'cancelled') {
+        throw new Error('Generation cancelled by user.');
+      }
       if (status.status === 'failed') {
         throw new Error(status.error || status.message || 'Remote AI Vocal Worker job failed.');
       }
@@ -371,10 +424,12 @@ async function generateAiVocalsRemoteAsync(url, payload, onProgress) {
     }
 
     if (!finalJob) {
-      throw new Error('Remote AI Vocal Worker timed out while generating vocals.');
+      throw new Error('Remote AI Vocal Worker timed out on this song (exceeded 4 minutes). Please retry with shorter lyrics or check worker health.');
     }
 
-    onProgress?.('pitch_correction', 53, 'Downloading lossless 48 kHz 24-bit AI vocal stems for studio mastering...');
+    if (shouldCancel?.()) {
+      throw new Error('Generation cancelled by user.');
+    }
 
     const hydratedVersions = [];
     for (const ver of finalJob.versions || []) {
@@ -417,7 +472,7 @@ async function generateAiVocalsRemoteAsync(url, payload, onProgress) {
       versions: hydratedVersions,
     };
   } finally {
-    // Best-effort remote temp cleanup
+    // Best-effort remote temp cleanup (also signals cancellation if still running!)
     fetch(`${url}/v2/jobs/${encodeURIComponent(jobId)}`, {
       method: 'DELETE',
       headers: buildWorkerHeaders(),
@@ -435,7 +490,7 @@ export async function generateAiVocalsViaWorker(payload, options = {}) {
   const { url, health, isRemote } = await ensureAiVocalWorkerReady({ onProgress, waitForColdStart: true });
 
   if (isRemote && health?.remoteAsyncSupported !== false) {
-    return generateAiVocalsRemoteAsync(url, payload, onProgress);
+    return generateAiVocalsRemoteAsync(url, payload, options);
   }
 
   const res = await fetch(`${url}/generate-vocals`, {
