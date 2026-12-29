@@ -105,19 +105,14 @@ jobs:
                   exist_ok=True,
               )
           except Exception as exc:
-              print(f"Primary create_repo({hardware}) note: {exc}")
-              # Fallback: try creating with default hardware (e.g. if Space already exists or PRO cpu-basic)
-              try:
-                  api.create_repo(
-                      repo_id=repo_id,
-                      repo_type="space",
-                      space_sdk=sdk,
-                      private=False,
-                      exist_ok=True,
-                  )
-              except Exception as exc2:
-                  print(f"::error::Hugging Face blocked Space creation: {exc2}")
-                  sys.exit(1)
+              print(f"create_repo({hardware}) message: {exc}")
+              api.create_repo(
+                  repo_id=repo_id,
+                  repo_type="space",
+                  space_sdk=sdk,
+                  private=False,
+                  exist_ok=True,
+              )
 
           api.upload_folder(
               folder_path="/tmp/hf_stage",
@@ -125,6 +120,19 @@ jobs:
               repo_type="space",
               commit_message=f"Deploy Clout City Records AI Vocal Worker ({sdk})",
           )
+
+          print(f"Requesting Space hardware={hardware}...")
+          try:
+              rt = api.request_space_hardware(repo_id=repo_id, hardware=hardware)
+              print(f"request_space_hardware response: stage={rt.stage}, hardware={rt.hardware}, requested={rt.requested_hardware}")
+          except Exception as hw_exc:
+              print(f"::error::Hugging Face rejected hardware={hardware}: {hw_exc}")
+              sys.exit(1)
+
+          try:
+              api.restart_space(repo_id=repo_id, factory_reboot=False)
+          except Exception as rs_exc:
+              print(f"restart_space note: {rs_exc}")
 
           owner, name = repo_id.split("/", 1)
           subdomain = f"{owner}-{name}".lower().replace("_", "-")
