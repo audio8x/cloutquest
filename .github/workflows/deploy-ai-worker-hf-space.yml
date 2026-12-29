@@ -4,8 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       hf_space_repo:
-        description: "Your Hugging Face Space ID (e.g. yourusername/clout-ai-vocal-worker)"
-        required: true
+        description: "Optional Space ID (leave blank to auto-create <your-hf-username>/clout-ai-vocal-worker)"
+        required: false
+        default: ""
         type: string
       space_sdk:
         description: "Space SDK: gradio (Free ZeroGPU for eligible accounts >30d) or docker (HF PRO CPU Basic 16GB)"
@@ -40,7 +41,7 @@ jobs:
             exit 1
           fi
 
-      - name: Prepare & Upload ai-worker to Hugging Face Space
+      - name: Auto-Create & Upload ai-worker to Hugging Face Space
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_SPACE_REPO: ${{ inputs.hf_space_repo }}
@@ -59,7 +60,7 @@ jobs:
           readme.write_text(text, encoding="utf-8")
           PY
           else
-            # Keep Gradio SDK requirements compatible with HF ZeroGPU (torch & gradio are preinstalled in Gradio ZeroGPU image)
+            # Keep Gradio SDK requirements compatible with HF ZeroGPU (torch & gradio are preinstalled)
             python3 - <<'PY'
           from pathlib import Path
           req = Path("/tmp/hf_stage/requirements.txt")
@@ -73,24 +74,62 @@ jobs:
 
           python3 - <<'PY'
           import os
+          import sys
           from huggingface_hub import HfApi
 
           api = HfApi(token=os.environ["HF_TOKEN"])
-          repo_id = os.environ["HF_SPACE_REPO"].strip()
+          who = api.whoami()
+          username = who.get("name")
+          is_pro = bool(who.get("isPro"))
+          print(f"Authenticated Hugging Face user: {username} (isPro={is_pro})")
+
+          repo_id = (os.environ.get("HF_SPACE_REPO") or "").strip()
+          if not repo_id:
+              repo_id = f"{username}/clout-ai-vocal-worker"
+
+          sdk = os.environ["SPACE_SDK"].strip()
+          hardware = "zero-a10g" if sdk == "gradio" else "cpu-basic"
+
+          print(f"Creating/ensuring Space repo_id={repo_id}, sdk={sdk}, hardware={hardware}...")
+          try:
+              api.create_repo(
+                  repo_id=repo_id,
+                  repo_type="space",
+                  space_sdk=sdk,
+                  space_hardware=hardware,
+                  private=False,
+                  exist_ok=True,
+              )
+          except Exception as exc:
+              print(f"Primary create_repo({hardware}) note: {exc}")
+              # Fallback: try creating with default hardware (e.g. if Space already exists or PRO cpu-basic)
+              try:
+                  api.create_repo(
+                      repo_id=repo_id,
+                      repo_type="space",
+                      space_sdk=sdk,
+                      private=False,
+                      exist_ok=True,
+                  )
+              except Exception as exc2:
+                  print(f"::error::Hugging Face blocked Space creation: {exc2}")
+                  sys.exit(1)
+
           api.upload_folder(
               folder_path="/tmp/hf_stage",
               repo_id=repo_id,
               repo_type="space",
-              commit_message=f"Deploy Clout City Records AI Vocal Worker ({os.environ['SPACE_SDK']})",
+              commit_message=f"Deploy Clout City Records AI Vocal Worker ({sdk})",
           )
+
           owner, name = repo_id.split("/", 1)
           subdomain = f"{owner}-{name}".lower().replace("_", "-")
           direct_url = f"https://{subdomain}.hf.space"
-          print(f"Uploaded successfully! Direct worker URL: {direct_url}")
+          print(f"DEPLOYED_SPACE_REPO={repo_id}")
+          print(f"DEPLOYED_WORKER_URL={direct_url}")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as s:
               s.write(f"### Synced AI Vocal Worker to Hugging Face Space `{repo_id}`\n\n")
-              s.write(f"- **SDK**: `{os.environ['SPACE_SDK']}`\n")
+              s.write(f"- **SDK**: `{sdk}`\n")
               s.write(f"- **Direct `CLOUT_AI_WORKER_URL`**: `{direct_url}`\n")
-              s.write(f"- **Space Page**: https://huggingface.co/spaces/{repo_id}\n\n")
-              s.write("Wait ~3–5 minutes for the Space status badge to turn green (**Running**), then verify `" + direct_url + "/health`.\n")
+              s.write(f"- **Space Page**: https://huggingface.co/spaces/{repo_id}\n")
           PY
