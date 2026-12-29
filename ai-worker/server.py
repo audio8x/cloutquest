@@ -64,22 +64,43 @@ _whisper_model: Any = None
 
 _jobs_lock = threading.Lock()
 _jobs: dict[str, dict[str, Any]] = {}
-_voice_profile_cache: dict[str, Any] = {}  # sha256 -> VoiceReferenceProfile (max 6 entries)
+_voice_cache_lock = threading.Lock()
+_voice_profile_cache: dict[str, Any] = {}  # profile_id -> VoiceReferenceProfile (max 16 entries)
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clout-ai-job")
 
 
-def _get_cached_voice_profile(engine: CloutAiVocalEngine, ref_path: str):
+def _compute_profile_id(raw_bytes: bytes) -> str:
     import hashlib
 
-    h = hashlib.sha256(Path(ref_path).read_bytes()).hexdigest()
-    cached = _voice_profile_cache.get(h)
-    if cached is not None:
-        return cached
-    vp = engine.analyze_voice_reference(ref_path)
-    if len(_voice_profile_cache) >= 6:
-        _voice_profile_cache.pop(next(iter(_voice_profile_cache)))
-    _voice_profile_cache[h] = vp
-    return vp
+    return f"vp_{hashlib.sha256(raw_bytes).hexdigest()[:24]}"
+
+
+def _get_cached_voice_profile_by_id(profile_id: Optional[str]):
+    if not profile_id:
+        return None
+    with _voice_cache_lock:
+        return _voice_profile_cache.get(profile_id)
+
+
+def _get_cached_voice_profile(engine: CloutAiVocalEngine, ref_path: str, known_profile_id: Optional[str] = None):
+    if known_profile_id:
+        cached = _get_cached_voice_profile_by_id(known_profile_id)
+        if cached is not None:
+            return cached, True
+
+    raw = Path(ref_path).read_bytes()
+    pid = known_profile_id or _compute_profile_id(raw)
+    with _voice_cache_lock:
+        cached = _voice_profile_cache.get(pid)
+        if cached is not None:
+            return cached, True
+
+    vp = engine.analyze_voice_reference(ref_path, profile_id=pid)
+    with _voice_cache_lock:
+        if len(_voice_profile_cache) >= 16:
+            _voice_profile_cache.pop(next(iter(_voice_profile_cache)))
+        _voice_profile_cache[pid] = vp
+    return vp, False
 
 
 def _get_expected_token() -> str:
@@ -153,12 +174,15 @@ class GenerateVocalsRequest(BaseModel):
     outputDir: str
     seed: str = "clout"
     voiceConsentGranted: bool = False
+    maxDurationSec: Optional[float] = None
+    generationMode: Optional[str] = None
     controls: dict[str, Any] = Field(default_factory=dict)
 
 
 class RemoteJobRequest(BaseModel):
-    referenceVocalBase64: str
-    referenceFilename: str = "voice_reference.wav"
+    referenceVocalBase64: Optional[str] = None
+    referenceFilename: str = "voice_reference.flac"
+    voiceProfileId: Optional[str] = None
     lyrics: str
     bpm: float = 132.0
     musicalKey: str = "C"
@@ -168,6 +192,8 @@ class RemoteJobRequest(BaseModel):
     versionIndices: list[int] = Field(default_factory=lambda: [1, 2, 3])
     seed: str = "clout"
     voiceConsentGranted: bool = False
+    maxDurationSec: Optional[float] = None
+    generationMode: Optional[str] = None
     controls: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -179,14 +205,14 @@ class VerifyLyricsRequest(BaseModel):
 
 def _encode_stem_lossless(wav_path: str) -> tuple[str, str]:
     """
-    Convert a 48 kHz 24-bit WAV stem to lossless 24-bit FLAC for 3-5x faster
+    Convert a 24-bit PCM WAV stem to lossless 24-bit FLAC for 3-5x faster
     remote HTTP transfer with zero lossy compression. Falls back to WAV if needed.
     """
     flac_path = str(Path(wav_path).with_suffix(".flac"))
     try:
         data, sr = sf.read(wav_path, dtype="float32", always_2d=True)
         sf.write(flac_path, data, sr, format="FLAC", subtype="PCM_24")
-        if os.path.exists(flac_path) and os.path.getsize(flac_path) > 1024:
+        if os.path.exists(flac_path) and os.path.getsize(flac_path) > 512:
             os.remove(wav_path)
             return flac_path, "flac"
     except Exception as exc:
@@ -194,8 +220,10 @@ def _encode_stem_lossless(wav_path: str) -> tuple[str, str]:
     return wav_path, "wav"
 
 
-def _voice_profile_summary(vp: Any) -> dict[str, Any]:
+def _voice_profile_summary(vp: Any, cache_hit: bool = False) -> dict[str, Any]:
     return {
+        "voiceProfileId": getattr(vp, "profile_id", "") or None,
+        "voiceProfileCacheHit": cache_hit,
         "medianPitchHz": vp.median_f0_hz,
         "minPitchHz": vp.min_f0_hz,
         "maxPitchHz": vp.max_f0_hz,
@@ -210,29 +238,40 @@ def _voice_profile_summary(vp: Any) -> dict[str, Any]:
 def _build_health_payload() -> dict[str, Any]:
     ready = False
     err = _engine_error
+    eng = None
     try:
-        get_engine()
+        eng = get_engine()
         ready = True
         err = None
     except Exception as exc:
         err = str(exc)
+
+    kokoro_q = bool(getattr(eng, "kokoro_quantized", False)) if eng else False
+    ov_q = bool(getattr(getattr(eng, "converter", None), "quantized", False)) if eng else False
+    prewarmed = len(getattr(eng, "_base_se_cache", {})) if eng else 0
 
     return {
         "ok": ready,
         "ready": ready,
         "service": "clout-city-records-ai-vocal-worker",
         "protocolVersion": 2,
+        "workerOptimizationVersion": "2.2-int8-multicore",
         "remoteAsyncSupported": True,
+        "voiceProfileCachingSupported": True,
         "authRequired": bool(_get_expected_token()),
         "device": DEVICE,
         "zeroGpuHost": IS_ZEROGPU,
         "cudaAvailable": DEVICE == "cuda",
         "gpuName": torch.cuda.get_device_name(0) if DEVICE == "cuda" else None,
+        "kokoroQuantized": kokoro_q,
+        "openvoiceQuantized": ov_q,
+        "prewarmedBaseVoices": prewarmed,
+        "cachedVoiceProfiles": len(_voice_profile_cache),
         "acestepConfigured": bool(os.environ.get("ACESTEP_API_URL", "").strip()),
         "models": {
-            "lyricVocalGenerator": "Kokoro-82M v1.0 ONNX (Apache 2.0)",
-            "voiceCloning": "OpenVoice v2 ToneColorConverter (MIT)",
-            "singingVocoder": "PyWORLD 24kHz->48kHz Studio Vocoder (MIT)",
+            "lyricVocalGenerator": f"Kokoro-82M v1.0 {'INT8 ' if kokoro_q else ''}ONNX (Apache 2.0)",
+            "voiceCloning": f"OpenVoice v2 ToneColorConverter {'INT8 ' if ov_q else ''}(MIT)",
+            "singingVocoder": "PyWORLD 22.05kHz Multi-Core Singing Vocoder (MIT)",
             "optionalGpuSinging": "ACE-Step 1.5 (MIT) via ACESTEP_API_URL",
         },
         "error": err,
@@ -249,7 +288,15 @@ def health():
     return _build_health_payload()
 
 
-def _execute_remote_job(job_id: str, req: RemoteJobRequest, work_dir: str, ref_path: str) -> None:
+def _execute_remote_job(
+    job_id: str,
+    req: RemoteJobRequest,
+    work_dir: str,
+    ref_path: Optional[str],
+    known_profile_id: Optional[str],
+) -> None:
+    t_job_start = time.perf_counter()
+
     def update(**fields: Any) -> None:
         with _jobs_lock:
             job = _jobs.get(job_id)
@@ -271,7 +318,7 @@ def _execute_remote_job(job_id: str, req: RemoteJobRequest, work_dir: str, ref_p
             status="running",
             stage="analyzing_voice",
             progress=10,
-            message="Extracting 256-dim speaker tone embedding from voice reference...",
+            message="Loading cached voice profile..." if known_profile_id and _get_cached_voice_profile_by_id(known_profile_id) else "Extracting 256-dim speaker tone embedding from voice reference...",
         )
         with _infer_lock:
             if is_cancelled():
@@ -279,13 +326,28 @@ def _execute_remote_job(job_id: str, req: RemoteJobRequest, work_dir: str, ref_p
                 return
 
             engine = get_engine()
-            voice_profile = _get_cached_voice_profile(engine, ref_path)
-            vp_summary = _voice_profile_summary(voice_profile)
+            t_vp = time.perf_counter()
+            if known_profile_id and not ref_path:
+                voice_profile = _get_cached_voice_profile_by_id(known_profile_id)
+                if voice_profile is None:
+                    raise RuntimeError("VOICE_PROFILE_CACHE_MISS")
+                vp_cache_hit = True
+            else:
+                voice_profile, vp_cache_hit = _get_cached_voice_profile(
+                    engine, ref_path or "", known_profile_id=known_profile_id
+                )
+            voice_analysis_ms = int((time.perf_counter() - t_vp) * 1000)
+
+            vp_summary = _voice_profile_summary(voice_profile, cache_hit=vp_cache_hit)
             update(
                 stage="generating_vocals",
                 progress=18,
                 voiceReferenceAnalysis=vp_summary,
-                message="Voice profile ready. Synthesizing new AI vocal performance from lyrics...",
+                message=(
+                    "Reused cached voice embedding (0ms analysis). Synthesizing new AI vocals..."
+                    if vp_cache_hit
+                    else "Voice profile ready. Synthesizing new AI vocal performance from lyrics..."
+                ),
             )
 
             v_indices = [int(v) for v in (req.versionIndices or [1, 2, 3]) if int(v) in (1, 2, 3)]
@@ -295,6 +357,8 @@ def _execute_remote_job(job_id: str, req: RemoteJobRequest, work_dir: str, ref_p
             versions_out: list[dict[str, Any]] = []
             stem_files: dict[str, str] = {}
             total_v = len(v_indices)
+            total_pack_ms = 0
+            is_preview = req.maxDurationSec is not None and float(req.maxDurationSec) > 0.0
 
             for idx, v_idx in enumerate(v_indices):
                 if is_cancelled():
@@ -303,14 +367,15 @@ def _execute_remote_job(job_id: str, req: RemoteJobRequest, work_dir: str, ref_p
 
                 v_base_pct = 20 + int((idx / total_v) * 74)
                 v_span_pct = max(10, int((1 / total_v) * 70))
+                song_tag = "Quick Preview" if is_preview else f"Song {v_idx}"
 
-                def on_line(line_num: int, total_lines: int, section_label: str) -> None:
-                    frac = line_num / max(1, total_lines)
+                def on_line(step_num: int, total_steps: int, section_label: str) -> None:
+                    frac = step_num / max(1, total_steps)
                     pct = min(94, v_base_pct + int(frac * v_span_pct))
                     update(
                         stage=f"generating_version_{v_idx}",
                         progress=pct,
-                        message=f"Song {v_idx}/3 — synthesizing line {line_num}/{total_lines} ({section_label})...",
+                        message=f"{song_tag} — step {step_num}/{total_steps} ({section_label})...",
                     )
 
                 v_out_dir = os.path.join(work_dir, f"ai_v{v_idx}")
@@ -326,14 +391,16 @@ def _execute_remote_job(job_id: str, req: RemoteJobRequest, work_dir: str, ref_p
                     controls=req.controls,
                     output_dir=v_out_dir,
                     seed_str=req.seed,
+                    max_duration_sec=req.maxDurationSec,
                     on_line_progress=on_line,
                     should_cancel=is_cancelled,
                 )
 
                 update(
                     progress=min(96, v_base_pct + v_span_pct),
-                    message=f"Song {v_idx}/3 — packing lossless 48 kHz 24-bit FLAC stems...",
+                    message=f"{song_tag} — packing lossless 24-bit FLAC stems...",
                 )
+                t_pack = time.perf_counter()
                 stems_meta: dict[str, dict[str, Any]] = {}
                 for stem_key, path_key in (
                     ("lead", "leadWavPath"),
@@ -353,9 +420,13 @@ def _execute_remote_job(job_id: str, req: RemoteJobRequest, work_dir: str, ref_p
                         "bytes": os.path.getsize(packed_path),
                         "downloadPath": f"/v2/jobs/{job_id}/stems/{stem_id}",
                     }
+                pack_ms = int((time.perf_counter() - t_pack) * 1000)
+                total_pack_ms += pack_ms
 
                 public_ver = {k: v for k, v in res.items() if not k.endswith("WavPath")}
                 public_ver["stems"] = stems_meta
+                if isinstance(public_ver.get("timingsMs"), dict):
+                    public_ver["timingsMs"]["stemPackMs"] = pack_ms
                 versions_out.append(public_ver)
 
                 gc.collect()
@@ -364,9 +435,10 @@ def _execute_remote_job(job_id: str, req: RemoteJobRequest, work_dir: str, ref_p
                     completedVersions=len(versions_out),
                     versions=list(versions_out),
                     _stemFiles=dict(stem_files),
-                    message=f"Song {v_idx}/3 vocals complete — lossless 48 kHz 24-bit stems ready.",
+                    message=f"{song_tag} vocals complete — lossless 24-bit stems ready.",
                 )
 
+            total_worker_ms = int((time.perf_counter() - t_job_start) * 1000)
             update(
                 status="completed",
                 stage="completed",
@@ -374,6 +446,12 @@ def _execute_remote_job(job_id: str, req: RemoteJobRequest, work_dir: str, ref_p
                 voiceReferenceAnalysis=vp_summary,
                 versions=versions_out,
                 _stemFiles=stem_files,
+                timingsMs={
+                    "voiceAnalysisMs": voice_analysis_ms,
+                    "voiceCacheHit": vp_cache_hit,
+                    "stemPackMs": total_pack_ms,
+                    "totalWorkerMs": total_worker_ms,
+                },
                 message=f"Completed {len(versions_out)} AI vocal performance(s).",
             )
     except Exception as exc:
@@ -401,27 +479,44 @@ def create_remote_job(req: RemoteJobRequest):
     if len((req.lyrics or "").strip()) < 6:
         raise HTTPException(status_code=400, detail="Submitted lyrics are required to generate new AI vocals.")
 
-    raw_b64 = (req.referenceVocalBase64 or "").strip()
-    if "," in raw_b64:
-        raw_b64 = raw_b64.split(",", 1)[1]
-    try:
-        ref_bytes = base64.b64decode(raw_b64, validate=False)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid base64 voice reference payload.")
-    if len(ref_bytes) < 256:
-        raise HTTPException(status_code=400, detail="Voice reference audio is empty or too small.")
-    if len(ref_bytes) > MAX_REF_AUDIO_BYTES:
-        raise HTTPException(status_code=413, detail="Voice reference audio exceeds 38 MB limit.")
-
     job_id = f"aijob_{uuid.uuid4().hex[:14]}"
     work_dir = str(JOBS_ROOT_DIR / job_id)
     os.makedirs(work_dir, exist_ok=True)
-    safe_ext = Path(req.referenceFilename or "voice_reference.wav").suffix.lower()
-    if safe_ext not in (".wav", ".flac", ".mp3", ".m4a", ".ogg", ".webm"):
-        safe_ext = ".wav"
-    ref_path = os.path.join(work_dir, f"voice_reference{safe_ext}")
-    with open(ref_path, "wb") as f:
-        f.write(ref_bytes)
+
+    ref_path: Optional[str] = None
+    known_profile_id: Optional[str] = (req.voiceProfileId or "").strip() or None
+
+    # Fast path: reuse cached voice embedding with 0-byte upload!
+    if known_profile_id and _get_cached_voice_profile_by_id(known_profile_id) is not None:
+        ref_path = None
+    else:
+        raw_b64 = (req.referenceVocalBase64 or "").strip()
+        if not raw_b64:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            if known_profile_id:
+                raise HTTPException(status_code=409, detail="VOICE_PROFILE_CACHE_MISS")
+            raise HTTPException(status_code=400, detail="Voice reference audio is required.")
+        if "," in raw_b64:
+            raw_b64 = raw_b64.split(",", 1)[1]
+        try:
+            ref_bytes = base64.b64decode(raw_b64, validate=False)
+        except Exception:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail="Invalid base64 voice reference payload.")
+        if len(ref_bytes) < 256:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail="Voice reference audio is empty or too small.")
+        if len(ref_bytes) > MAX_REF_AUDIO_BYTES:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            raise HTTPException(status_code=413, detail="Voice reference audio exceeds 38 MB limit.")
+
+        known_profile_id = _compute_profile_id(ref_bytes)
+        safe_ext = Path(req.referenceFilename or "voice_reference.flac").suffix.lower()
+        if safe_ext not in (".wav", ".flac", ".mp3", ".m4a", ".ogg", ".webm"):
+            safe_ext = ".wav"
+        ref_path = os.path.join(work_dir, f"voice_reference{safe_ext}")
+        with open(ref_path, "wb") as f:
+            f.write(ref_bytes)
 
     now = time.time()
     with _jobs_lock:
@@ -436,6 +531,7 @@ def create_remote_job(req: RemoteJobRequest):
             "completedVersions": 0,
             "voiceReferenceAnalysis": None,
             "versions": [],
+            "timingsMs": None,
             "error": None,
             "_workDir": work_dir,
             "_stemFiles": {},
@@ -443,8 +539,8 @@ def create_remote_job(req: RemoteJobRequest):
             "_updatedAt": now,
         }
 
-    _executor.submit(_execute_remote_job, job_id, req, work_dir, ref_path)
-    return {"ok": True, "jobId": job_id, "status": "queued"}
+    _executor.submit(_execute_remote_job, job_id, req, work_dir, ref_path, known_profile_id)
+    return {"ok": True, "jobId": job_id, "status": "queued", "voiceProfileCacheHit": ref_path is None}
 
 
 @app.get("/v2/jobs/{job_id}", dependencies=[Depends(require_worker_auth)])
@@ -502,7 +598,7 @@ def generate_vocals(req: GenerateVocalsRequest):
     try:
         with _infer_lock:
             engine = get_engine()
-            voice_profile = engine.analyze_voice_reference(req.referenceVocalPath)
+            voice_profile, vp_cache_hit = _get_cached_voice_profile(engine, req.referenceVocalPath)
 
             versions = []
             for v_idx in req.versionIndices:
@@ -519,13 +615,14 @@ def generate_vocals(req: GenerateVocalsRequest):
                     controls=req.controls,
                     output_dir=v_out_dir,
                     seed_str=req.seed,
+                    max_duration_sec=req.maxDurationSec,
                 )
                 versions.append(res)
 
         return {
             "ok": True,
             "device": DEVICE,
-            "voiceReferenceAnalysis": _voice_profile_summary(voice_profile),
+            "voiceReferenceAnalysis": _voice_profile_summary(voice_profile, cache_hit=vp_cache_hit),
             "versions": versions,
         }
     except HTTPException:

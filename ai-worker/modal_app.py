@@ -70,7 +70,7 @@ elif os.environ.get("CLOUT_AI_WORKER_TOKEN"):
     memory=4096,
     gpu=MODAL_GPU,
     timeout=600,
-    scaledown_window=90,
+    scaledown_window=300,
     max_containers=1,
     secrets=_optional_secrets,
 )
@@ -84,6 +84,8 @@ def fastapi_app():
     os.environ.setdefault("CLOUT_AI_MODELS_DIR", "/app/models")
     os.environ.setdefault("OMP_NUM_THREADS", "4")
     os.environ.setdefault("MKL_NUM_THREADS", "4")
+    os.environ.setdefault("ORT_INTRA_OP_NUM_THREADS", "4")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
     import server as worker_server
 

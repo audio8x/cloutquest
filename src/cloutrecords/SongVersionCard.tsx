@@ -87,16 +87,9 @@ export const SongVersionCard: React.FC<SongVersionCardProps> = ({
   const accentHex =
     version.versionIndex === 1 ? '#00e5ff' : version.versionIndex === 2 ? '#a855f7' : '#f43f5e';
 
-  const triggerDownload = (url: string, filename: string) => {
+  const makeDownloadHref = (url: string) => {
     const sep = url.includes('?') ? '&' : '?';
-    const dlUrl = `${url}${sep}download=1`;
-    const a = document.createElement('a');
-    a.href = dlUrl;
-    a.download = filename;
-    a.rel = 'noopener';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    return `${url}${sep}download=1`;
   };
 
   const safeSlug = songTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'track';
@@ -239,42 +232,42 @@ export const SongVersionCard: React.FC<SongVersionCardProps> = ({
         }}
       />
 
-      {/* Download Buttons (MP3, WAV, Isolated Vocals, Isolated Instrumental) */}
+      {/* Download Links (320 kbps MP3, 24-bit WAV, Isolated Vocals, Isolated Instrumental — native anchors for iPhone Safari!) */}
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-        <button
-          type="button"
+        <a
+          href={makeDownloadHref(version.mixMp3Url)}
+          download={`${safeSlug}-v${version.versionIndex}.mp3`}
           className="btn-gold"
-          style={{ padding: '6px 10px', fontSize: '0.73rem' }}
-          onClick={() => triggerDownload(version.mixMp3Url, `${safeSlug}-v${version.versionIndex}.mp3`)}
+          style={{ padding: '6px 10px', fontSize: '0.73rem', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 5 }}
         >
-          <Download size={13} /> MP3
-        </button>
-        <button
-          type="button"
+          <Download size={13} /> MP3 320k
+        </a>
+        <a
+          href={makeDownloadHref(version.mixWavUrl)}
+          download={`${safeSlug}-v${version.versionIndex}.wav`}
           className="btn-ghost"
-          style={{ padding: '6px 10px', fontSize: '0.73rem' }}
-          onClick={() => triggerDownload(version.mixWavUrl, `${safeSlug}-v${version.versionIndex}.wav`)}
+          style={{ padding: '6px 10px', fontSize: '0.73rem', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 5 }}
         >
-          <Download size={13} /> WAV
-        </button>
+          <Download size={13} /> WAV 24-bit
+        </a>
         {version.stemsSupported && (
           <>
-            <button
-              type="button"
+            <a
+              href={makeDownloadHref(version.vocalsWavUrl)}
+              download={`${safeSlug}-v${version.versionIndex}-vocals.wav`}
               className="btn-ghost"
-              style={{ padding: '6px 9px', fontSize: '0.72rem' }}
-              onClick={() => triggerDownload(version.vocalsWavUrl, `${safeSlug}-v${version.versionIndex}-vocals.wav`)}
+              style={{ padding: '6px 9px', fontSize: '0.72rem', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 5 }}
             >
               <Download size={12} /> Vocals Stem
-            </button>
-            <button
-              type="button"
+            </a>
+            <a
+              href={makeDownloadHref(version.instrumentalWavUrl)}
+              download={`${safeSlug}-v${version.versionIndex}-beat.wav`}
               className="btn-ghost"
-              style={{ padding: '6px 9px', fontSize: '0.72rem' }}
-              onClick={() => triggerDownload(version.instrumentalWavUrl, `${safeSlug}-v${version.versionIndex}-beat.wav`)}
+              style={{ padding: '6px 9px', fontSize: '0.72rem', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 5 }}
             >
               <Download size={12} /> Beat Stem
-            </button>
+            </a>
           </>
         )}
       </div>

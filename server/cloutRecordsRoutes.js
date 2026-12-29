@@ -11,9 +11,10 @@ import {
   generateCoverArtDataUrl,
   getProviderStatus,
   regenerateSingleVersion,
-  resolveSongAudioFile,
+  resolveSongAudioFileAsync,
   runFullSongGenerationPipeline,
 } from './cloutRecordsEngine.js';
+import { createRecordsPersistence } from './cloutRecordsPersistence.js';
 
 const STATE_FILE = path.join(RECORDS_STORAGE_DIR, 'clout_records_state.json');
 
@@ -114,9 +115,14 @@ function loadPersistedJobs() {
     for (const j of raw.slice(-40)) {
       if (!j || !j.jobId) continue;
       if (j.status === 'queued' || j.status === 'running') {
+        const hasSavedVocals = Array.isArray(j.savedVocalVersions) && j.savedVocalVersions.length > 0;
         j.status = 'failed';
         j.stage = 'failed';
-        j.error = 'Server restarted while this generation was in progress. Tap Retry Generation to continue.';
+        j.canRetryMastering = hasSavedVocals;
+        j.canResume = Boolean(j.generationParams);
+        j.error = hasSavedVocals
+          ? 'Server restarted during mastering. Your synthesized AI vocal stems were saved — tap Retry Mastering to continue without regenerating vocals.'
+          : 'Server restarted while this generation was in progress. Tap Retry / Resume to continue.';
         j.message = j.error;
         j.updatedAt = nowIso;
       }
@@ -147,23 +153,85 @@ function pushJobLog(jobRecord, message) {
   }
 }
 
+function estimateRemainingSeconds(job, elapsedSec) {
+  if (['completed', 'failed', 'cancelled'].includes(job.status)) return 0;
+  const mode = job.generationMode || job.generationParams?.generationMode || 'studio_triple';
+  const priorTotalSec = mode === 'quick_preview' ? 22 : mode === 'fast_single' ? 48 : 135;
+  const pct = Math.max(0, Math.min(99, Number(job.progress || 0)));
+
+  if (pct <= 12 || elapsedSec < 4) {
+    return Math.max(3, Math.round(priorTotalSec - elapsedSec * 0.6));
+  }
+
+  // Compute real measured rate from effective progress (8%..99%)
+  const effFrac = Math.max(0.05, Math.min(0.98, (pct - 8) / 91));
+  const measuredTotalSec = elapsedSec / effFrac;
+  // Blend prior early, trust measured rate 100% once >= 28% complete
+  const trustMeasured = Math.max(0.25, Math.min(1.0, (pct - 12) / 18));
+  const blendedTotalSec = measuredTotalSec * trustMeasured + priorTotalSec * (1 - trustMeasured);
+  return Math.max(2, Math.round(blendedTotalSec - elapsedSec));
+}
+
 function serializeJobForClient(job) {
   const startMs = Date.parse(job.startedAt || job.createdAt || '') || Date.now();
   const endMs = ['completed', 'failed', 'cancelled'].includes(job.status)
     ? (Date.parse(job.updatedAt || '') || Date.now())
     : Date.now();
   const elapsedSec = Math.max(0, Math.round((endMs - startMs) / 1000));
-  const { cancelRequested: _c, ...pub } = job;
-  return { ...pub, elapsedSec };
+  const savedVocalVersions = Array.isArray(job.savedVocalVersions) ? job.savedVocalVersions : [];
+  const songObj = job.song || (job.songId && state.songs[job.songId] ? state.songs[job.songId] : undefined);
+  const generationMode = job.generationMode || job.generationParams?.generationMode || 'studio_triple';
+  const targetVersionsCount = Number(job.targetVersionsCount || (generationMode === 'studio_triple' ? 3 : 1));
+  const completedCount = songObj?.versions?.length ?? Number(job.completedVersions || 0);
+  const canRetryMastering =
+    ['failed', 'cancelled'].includes(job.status) &&
+    Boolean(job.generationParams) &&
+    (savedVocalVersions.some((v) => !songObj?.versions?.some((mv) => mv.versionIndex === v)) ||
+      (completedCount > 0 && completedCount < targetVersionsCount));
+  const canResume =
+    ['failed', 'cancelled'].includes(job.status) &&
+    Boolean(job.generationParams) &&
+    completedCount < targetVersionsCount;
+  const estimatedRemainingSec = estimateRemainingSeconds(job, elapsedSec);
+
+  const {
+    cancelRequested: _c,
+    generationParams: _gp,
+    synthesizedMetaByVersion: _sm,
+    creditSource: _cs,
+    ...pub
+  } = job;
+  return {
+    ...pub,
+    generationMode,
+    targetVersionsCount,
+    song: songObj,
+    completedVersions: completedCount,
+    savedVocalVersions,
+    canRetryMastering,
+    canResume,
+    progressSeq: Number(job.progressSeq || 0),
+    elapsedSec,
+    estimatedRemainingSec,
+    stageTimings: job.stageTimings || undefined,
+  };
 }
 
 loadPersistedJobs();
 
-function saveState() {
+let activePersistence = null;
+
+function saveState(changedSong = null) {
   try {
     fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
   } catch (err) {
     console.warn('Clout Records state save warning:', err.message);
+  }
+  if (activePersistence?.enabled) {
+    if (changedSong) {
+      void activePersistence.persistSong(changedSong);
+    }
+    activePersistence.schedulePersistMeta(state);
   }
 }
 
@@ -250,6 +318,106 @@ function decodeBase64AudioToFile(dataUrlOrBase64, outPath) {
 
 export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotification, grantXpAndBadges }) {
   const bigJson = express.json({ limit: '56mb' });
+  const persistence = createRecordsPersistence(db);
+  activePersistence = persistence;
+
+  // Hydrate persisted songs, jobs, wallets, and voice profiles from Firestore once at startup
+  const hydrationPromise = persistence
+    .hydrateFromFirestore(state, jobs)
+    .catch((err) => {
+      console.warn('Clout Records startup hydration warning:', err?.message || err);
+    });
+  let hydrated = false;
+  async function ensureHydrated() {
+    if (hydrated) return;
+    await hydrationPromise;
+    hydrated = true;
+  }
+
+  // Long-poll waiter registry (keeps Cloud Run Starter Tier CPU unthrottled via bounded <=12s requests
+  // while NEVER holding a single HTTP request open for the entire generation!)
+  const jobWaiters = new Map(); // jobId -> Set<() => void>
+  const jobPersistThrottle = new Map(); // jobId -> lastPersistMs
+
+  function notifyJobUpdate(jobRecord, { forcePersist = false, forceWake = false } = {}) {
+    jobRecord.progressSeq = Number(jobRecord.progressSeq || 0) + 1;
+    jobRecord.updatedAt = new Date().toISOString();
+    saveJobs();
+
+    const nowMs = Date.now();
+    const lastPersist = jobPersistThrottle.get(jobRecord.jobId) || 0;
+    if (persistence.enabled && (forcePersist || nowMs - lastPersist >= 3000)) {
+      jobPersistThrottle.set(jobRecord.jobId, nowMs);
+      void persistence.persistJob(jobRecord);
+    }
+
+    const waiters = jobWaiters.get(jobRecord.jobId);
+    if (waiters && waiters.size > 0) {
+      if (forceWake || ['completed', 'failed', 'cancelled'].includes(jobRecord.status)) {
+        for (const wake of Array.from(waiters)) {
+          try {
+            wake();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }
+
+  function waitForJobProgress(jobId, sinceSeq, maxWaitMs) {
+    return new Promise((resolve) => {
+      const job = jobs.get(jobId);
+      if (!job || ['completed', 'failed', 'cancelled'].includes(job.status)) {
+        return resolve();
+      }
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(checkInt);
+        const set = jobWaiters.get(jobId);
+        if (set) {
+          set.delete(done);
+          if (set.size === 0) jobWaiters.delete(jobId);
+        }
+        resolve();
+      };
+      let set = jobWaiters.get(jobId);
+      if (!set) {
+        set = new Set();
+        jobWaiters.set(jobId, set);
+      }
+      set.add(done);
+
+      // Hold at least ~900ms on incremental progress ticks so Cloud Run keeps active CPU allocation
+      // across consecutive short long-polls, while waking IMMEDIATELY on terminal/milestone events!
+      const startedAt = Date.now();
+      const checkInt = setInterval(() => {
+        const cur = jobs.get(jobId);
+        if (!cur || ['completed', 'failed', 'cancelled'].includes(cur.status)) {
+          done();
+          return;
+        }
+        if (Number(cur.progressSeq || 0) > sinceSeq && Date.now() - startedAt >= 900) {
+          done();
+        }
+      }, 300);
+
+      const timer = setTimeout(done, maxWaitMs);
+    });
+  }
+
+  // Dedicated serialized background worker queue for AI generation & FFmpeg mastering
+  // (processes 1 job at a time so 512 MiB Cloud Run container never OOMs or thrashes CPU)
+  let backgroundWorkerTail = Promise.resolve();
+  function enqueueBackgroundWorker(fn) {
+    backgroundWorkerTail = backgroundWorkerTail
+      .catch(() => {})
+      .then(fn)
+      .catch((err) => console.error('Clout Records background worker uncaught error:', err));
+  }
 
   async function resolveUserIdentity(req) {
     const uid = req.user.uid;
@@ -276,7 +444,8 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
   });
 
   // 2. Wallet, free allowance, rewarded ads & authorized upgrades
-  app.get('/api/records/wallet', requireAuth, (req, res) => {
+  app.get('/api/records/wallet', requireAuth, async (req, res) => {
+    await ensureHydrated();
     res.json({ wallet: getOrCreateWallet(req.user.uid) });
   });
 
@@ -459,6 +628,7 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
         autoDetectKey = true,
         vocalStyle = 'Melodic Flow',
         presetId = 'melodic_rap',
+        generationMode = 'fast_single',
         voiceConsentGranted = false,
         fxSettings = {},
         vocalUploadId,
@@ -468,6 +638,11 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
         customBeatBase64,
         customBeatExt = 'mp3',
       } = req.body || {};
+
+      const safeGenerationMode = ['quick_preview', 'fast_single', 'studio_triple'].includes(generationMode)
+        ? generationMode
+        : 'studio_triple';
+      const targetVersionsCount = safeGenerationMode === 'studio_triple' ? 3 : 1;
 
       const cleanTitle = String(title || '').trim().slice(0, 80);
       const cleanLyrics = String(lyrics || '').trim().slice(0, 6000);
@@ -560,27 +735,8 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
       };
 
       const now = new Date().toISOString();
-      const jobRecord = {
-        jobId,
-        ownerUid: identity.uid,
-        title: cleanTitle,
-        status: 'queued',
-        stage: 'queued',
-        progress: 4,
-        completedVersions: 0,
-        message: 'Queued in Clout Records AI Vocal Generation pipeline...',
-        logs: ['Voice reference & consent verified. Connecting to AI vocal synthesis worker...'],
+      const generationParams = {
         songId,
-        cancelRequested: false,
-        startedAt: now,
-        createdAt: now,
-        updatedAt: now,
-      };
-      jobs.set(jobId, jobRecord);
-      saveJobs();
-
-      const buildSongSnapshot = (meta) => ({
-        id: songId,
         ownerUid: identity.uid,
         ownerName: identity.displayName,
         ownerHandle: identity.handle,
@@ -589,125 +745,65 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
         lyrics: cleanLyrics,
         genre,
         mood: String(mood).slice(0, 60),
-        bpm: meta.bpm || Math.max(60, Math.min(200, Number(bpm) || 132)),
-        musicalKey: meta.musicalKey || musicalKey,
-        musicalScale: meta.musicalScale || musicalScale,
+        bpm: Math.max(60, Math.min(200, Number(bpm) || 132)),
+        requestedKey: String(musicalKey).slice(0, 4),
+        requestedScale: musicalScale === 'major' ? 'major' : 'minor',
+        autoDetectKey: Boolean(autoDetectKey),
         vocalStyle: String(vocalStyle).slice(0, 60),
         presetId: String(presetId).slice(0, 40),
+        generationMode: safeGenerationMode,
         fxSettings: safeFx,
-        vocalAnalysis: meta.vocalAnalysis,
-        instrumentalAnalysis: meta.instrumentalAnalysis || undefined,
-        songStructure: meta.songStructure || undefined,
-        versions: meta.versions,
-        publishedVersionIndex: null,
-        visibility: 'private',
-        promoted: false,
-        playsCount: 0,
-        likesCount: 0,
-        commentsCount: 0,
+        hasCustomBeat: Boolean(customBeatPath),
         createdAt: now,
-        updatedAt: new Date().toISOString(),
-      });
+      };
 
-      // Launch real asynchronous background AI vocal generation job (sequential 1 song at a time + immediate save)!
-      setImmediate(async () => {
-        if (jobRecord.cancelRequested) return;
-        jobRecord.status = 'running';
-        saveJobs();
-        try {
-          const result = await runFullSongGenerationPipeline({
-            songId,
-            vocalFilePath,
-            customBeatPath,
-            title: cleanTitle,
-            lyrics: cleanLyrics,
-            artistHandle: identity.handle,
-            genre,
-            mood: String(mood).slice(0, 60),
-            bpm: Math.max(60, Math.min(200, Number(bpm) || 132)),
-            requestedKey: String(musicalKey).slice(0, 4),
-            requestedScale: musicalScale === 'major' ? 'major' : 'minor',
-            autoDetectKey: Boolean(autoDetectKey),
-            voiceConsentGranted: true,
-            fx: safeFx,
-            shouldCancel: () => Boolean(jobRecord.cancelRequested),
-            onProgress: (stage, progress, message) => {
-              if (jobRecord.cancelRequested) return;
-              jobRecord.stage = stage;
-              jobRecord.progress = progress;
-              jobRecord.message = message;
-              pushJobLog(jobRecord, message);
-              jobRecord.updatedAt = new Date().toISOString();
-              saveJobs();
-            },
-            onVersionComplete: (versionObj, partialMeta) => {
-              const partialSong = buildSongSnapshot(partialMeta);
-              state.songs[songId] = partialSong;
-              saveState();
-              jobRecord.completedVersions = partialMeta.versions.length;
-              jobRecord.song = partialSong;
-              const readyMsg = `Song ${versionObj.versionIndex}/3 (${versionObj.versionLabel}) saved & ready to play!`;
-              jobRecord.message = readyMsg;
-              pushJobLog(jobRecord, readyMsg);
-              jobRecord.updatedAt = new Date().toISOString();
-              saveJobs();
-            },
-          });
+      const modeDisplay =
+        safeGenerationMode === 'quick_preview'
+          ? 'Quick Preview (15s)'
+          : safeGenerationMode === 'fast_single'
+            ? 'Fast Mode (1 Full Song)'
+            : 'Studio Mode (3 Full Songs)';
 
-          const song = buildSongSnapshot(result);
-          state.songs[songId] = song;
-          saveState();
+      const jobRecord = {
+        jobId,
+        ownerUid: identity.uid,
+        title: cleanTitle,
+        generationMode: safeGenerationMode,
+        targetVersionsCount,
+        status: 'queued',
+        stage: 'queued',
+        progress: 4,
+        progressSeq: 1,
+        completedVersions: 0,
+        savedVocalVersions: [],
+        synthesizedMetaByVersion: {},
+        ffmpegProgress: null,
+        stageTimings: null,
+        generationParams,
+        creditSource: creditRes.source,
+        message: `Queued (${modeDisplay}) in Clout Records AI worker...`,
+        logs: [`Voice reference & consent verified. Queued ${modeDisplay} in background studio worker...`],
+        songId,
+        cancelRequested: false,
+        startedAt: now,
+        createdAt: now,
+        updatedAt: now,
+      };
+      jobs.set(jobId, jobRecord);
+      notifyJobUpdate(jobRecord, { forcePersist: true, forceWake: true });
 
-          jobRecord.status = 'completed';
-          jobRecord.stage = 'completed';
-          jobRecord.progress = 100;
-          jobRecord.completedVersions = result.versions.length;
-          jobRecord.message = 'All 3 mastered songs, WAV/MP3 exports & stems are ready!';
-          pushJobLog(jobRecord, 'Completed all 3 genuinely distinct mastered songs.');
-          jobRecord.song = song;
-          jobRecord.updatedAt = new Date().toISOString();
-          saveJobs();
-
-          // Reward creator XP for recording a song in Clout Records!
-          void grantXpAndBadges(identity.uid, 45, ['first-drop']).catch(() => {});
-        } catch (err) {
-          const isCancelled = Boolean(jobRecord.cancelRequested) || /cancelled by user/i.test(String(err?.message || ''));
-          if (isCancelled) {
-            jobRecord.status = 'cancelled';
-            jobRecord.stage = 'cancelled';
-            jobRecord.error = 'Generation cancelled by user.';
-            jobRecord.message =
-              jobRecord.completedVersions > 0
-                ? `Cancelled after saving ${jobRecord.completedVersions} completed song(s) to your library.`
-                : 'Generation cancelled. Your credit has been refunded.';
-            pushJobLog(jobRecord, jobRecord.message);
-            jobRecord.updatedAt = new Date().toISOString();
-            saveJobs();
-          } else {
-            console.error(`Clout Records job ${jobId} failed:`, err);
-            jobRecord.status = 'failed';
-            jobRecord.stage = 'failed';
-            jobRecord.error = err instanceof Error ? err.message : 'Audio generation failed.';
-            jobRecord.message = jobRecord.error;
-            pushJobLog(jobRecord, `Error: ${jobRecord.error}`);
-            jobRecord.updatedAt = new Date().toISOString();
-            saveJobs();
-          }
-          // Refund credit if 0 versions were saved
-          if (!jobRecord.completedVersions) {
-            const w = state.wallets[identity.uid];
-            if (w) {
-              if (creditRes.source === 'free_daily' && w.freeDailyUsed > 0) w.freeDailyUsed -= 1;
-              else w.aiCredits += 1;
-              saveState();
-            }
-          }
-        }
+      launchBackgroundGenerationJob(jobRecord, {
+        vocalFilePath,
+        customBeatPath,
+        creditRes,
+        isRetry: false,
       });
 
       return res.status(202).json({
         jobId,
         status: jobRecord.status,
+        generationMode: safeGenerationMode,
+        targetVersionsCount,
         wallet: getOrCreateWallet(req.user.uid),
       });
     } catch (err) {
@@ -716,8 +812,205 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
     }
   });
 
-  // Active / most recent job lookup so users can leave the studio and return without losing progress
-  app.get('/api/records/jobs/active', requireAuth, (req, res) => {
+  function buildSongSnapshotFromJob(jobRecord, meta) {
+    const gp = jobRecord.generationParams || {};
+    const existing = state.songs[jobRecord.songId];
+    return {
+      id: jobRecord.songId,
+      ownerUid: gp.ownerUid || jobRecord.ownerUid,
+      ownerName: gp.ownerName || existing?.ownerName || 'Clout Artist',
+      ownerHandle: gp.ownerHandle || existing?.ownerHandle || 'artist',
+      ownerAvatar: gp.ownerAvatar || existing?.ownerAvatar || '',
+      title: gp.title || jobRecord.title || existing?.title || 'Untitled Track',
+      lyrics: gp.lyrics || existing?.lyrics || '',
+      genre: gp.genre || existing?.genre || 'Melodic rap',
+      mood: gp.mood || existing?.mood || 'Hype & Triumphant',
+      bpm: meta.bpm || gp.bpm || existing?.bpm || 132,
+      musicalKey: meta.musicalKey || gp.requestedKey || existing?.musicalKey || 'C',
+      musicalScale: meta.musicalScale || gp.requestedScale || existing?.musicalScale || 'minor',
+      vocalStyle: gp.vocalStyle || existing?.vocalStyle || 'Melodic Flow',
+      presetId: gp.presetId || existing?.presetId || 'melodic_rap',
+      fxSettings: gp.fxSettings || existing?.fxSettings || {},
+      vocalAnalysis: meta.vocalAnalysis || existing?.vocalAnalysis,
+      instrumentalAnalysis: meta.instrumentalAnalysis || existing?.instrumentalAnalysis || undefined,
+      songStructure: meta.songStructure || existing?.songStructure || undefined,
+      versions: meta.versions || existing?.versions || [],
+      publishedVersionIndex: existing?.publishedVersionIndex ?? null,
+      visibility: existing?.visibility || 'private',
+      promoted: Boolean(existing?.promoted),
+      playsCount: Number(existing?.playsCount || 0),
+      likesCount: Number(existing?.likesCount || 0),
+      commentsCount: Number(existing?.commentsCount || 0),
+      createdAt: existing?.createdAt || gp.createdAt || jobRecord.createdAt,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  function launchBackgroundGenerationJob(jobRecord, { vocalFilePath = null, customBeatPath = null, creditRes = null, isRetry = false } = {}) {
+    enqueueBackgroundWorker(async () => {
+      if (jobRecord.cancelRequested) return;
+      const gp = jobRecord.generationParams || {};
+      const existingSong = state.songs[jobRecord.songId];
+      const safeMode = jobRecord.generationMode || gp.generationMode || 'studio_triple';
+      const totalSongs = Number(jobRecord.targetVersionsCount || (safeMode === 'studio_triple' ? 3 : 1));
+      const isQuickPreview = safeMode === 'quick_preview';
+
+      jobRecord.status = 'running';
+      jobRecord.error = undefined;
+      jobRecord.ffmpegProgress = null;
+      notifyJobUpdate(jobRecord, { forcePersist: true, forceWake: true });
+
+      try {
+        const result = await runFullSongGenerationPipeline({
+          songId: jobRecord.songId,
+          vocalFilePath,
+          customBeatPath,
+          title: gp.title || jobRecord.title,
+          lyrics: gp.lyrics || '',
+          artistHandle: gp.ownerHandle || 'artist',
+          genre: gp.genre || 'Melodic rap',
+          mood: gp.mood || 'Hype & Triumphant',
+          bpm: gp.bpm || 132,
+          requestedKey: gp.requestedKey || 'C',
+          requestedScale: gp.requestedScale === 'major' ? 'major' : 'minor',
+          autoDetectKey: Boolean(gp.autoDetectKey),
+          voiceConsentGranted: true,
+          generationMode: safeMode,
+          fx: gp.fxSettings || {},
+          persistence,
+          existingVersions: existingSong?.versions || [],
+          savedSynthesizedByVersion: jobRecord.synthesizedMetaByVersion || {},
+          precomputedMeta: gp.resolvedMeta || (existingSong ? {
+            bpm: existingSong.bpm,
+            musicalKey: existingSong.musicalKey,
+            musicalScale: existingSong.musicalScale,
+            vocalAnalysis: existingSong.vocalAnalysis,
+            instrumentalAnalysis: existingSong.instrumentalAnalysis,
+            songStructure: existingSong.songStructure,
+            hasCustomBeat: Boolean(gp.hasCustomBeat),
+          } : null),
+          shouldCancel: () => Boolean(jobRecord.cancelRequested),
+          onProgress: (stage, progress, message) => {
+            if (jobRecord.cancelRequested) return;
+            jobRecord.stage = stage;
+            jobRecord.progress = progress;
+            jobRecord.message = message;
+            pushJobLog(jobRecord, message);
+            notifyJobUpdate(jobRecord);
+          },
+          onFfmpegProgress: (ffProgress) => {
+            if (jobRecord.cancelRequested) return;
+            jobRecord.ffmpegProgress = ffProgress;
+            notifyJobUpdate(jobRecord);
+          },
+          onTimingsUpdate: (timings) => {
+            jobRecord.stageTimings = timings;
+          },
+          onVocalsSynthesized: async (vIdx, savedMeta, resolvedMeta) => {
+            if (!jobRecord.synthesizedMetaByVersion) jobRecord.synthesizedMetaByVersion = {};
+            jobRecord.synthesizedMetaByVersion[String(vIdx)] = savedMeta;
+            const prevSaved = new Set(Array.isArray(jobRecord.savedVocalVersions) ? jobRecord.savedVocalVersions : []);
+            prevSaved.add(vIdx);
+            jobRecord.savedVocalVersions = Array.from(prevSaved).sort((a, b) => a - b);
+            if (jobRecord.generationParams) {
+              jobRecord.generationParams.resolvedMeta = {
+                ...resolvedMeta,
+                hasCustomBeat: Boolean(jobRecord.generationParams.hasCustomBeat),
+              };
+            }
+            const tag = isQuickPreview ? 'Quick Preview' : totalSongs === 1 ? 'Song 1' : `Song ${vIdx}/${totalSongs}`;
+            pushJobLog(
+              jobRecord,
+              `${tag} synthesized vocal stems saved (${savedMeta.linesPerformed || 0} lines) — starting FFmpeg mastering...`
+            );
+            notifyJobUpdate(jobRecord, { forcePersist: true, forceWake: true });
+          },
+          onVersionComplete: async (versionObj, partialMeta) => {
+            const partialSong = buildSongSnapshotFromJob(jobRecord, partialMeta);
+            state.songs[jobRecord.songId] = partialSong;
+            saveState(partialSong);
+            jobRecord.completedVersions = partialMeta.versions.length;
+            jobRecord.song = partialSong;
+            jobRecord.ffmpegProgress = null;
+            const tag = isQuickPreview
+              ? 'Quick Preview (15s)'
+              : totalSongs === 1
+                ? `Song 1 (${versionObj.versionLabel})`
+                : `Song ${versionObj.versionIndex}/${totalSongs} (${versionObj.versionLabel})`;
+            const readyMsg = `${tag} mastered, saved & ready to play/download!`;
+            jobRecord.message = readyMsg;
+            pushJobLog(jobRecord, readyMsg);
+            notifyJobUpdate(jobRecord, { forcePersist: true, forceWake: true });
+          },
+        });
+
+        const song = buildSongSnapshotFromJob(jobRecord, result);
+        state.songs[jobRecord.songId] = song;
+        saveState(song);
+
+        jobRecord.status = 'completed';
+        jobRecord.stage = 'completed';
+        jobRecord.progress = 100;
+        jobRecord.ffmpegProgress = null;
+        jobRecord.stageTimings = result.stageTimings || jobRecord.stageTimings;
+        jobRecord.completedVersions = result.versions.length;
+        jobRecord.message = isQuickPreview
+          ? '15s Quick Preview ready (48 kHz 24-bit WAV + 320 kbps MP3)!'
+          : totalSongs === 1
+            ? 'Mastered song ready (48 kHz 24-bit WAV + 320 kbps MP3)!'
+            : 'All 3 mastered songs, 24-bit WAV & 320 kbps MP3 exports are ready!';
+        pushJobLog(jobRecord, jobRecord.message);
+        jobRecord.song = song;
+        notifyJobUpdate(jobRecord, { forcePersist: true, forceWake: true });
+
+        if (!isRetry) {
+          void grantXpAndBadges(jobRecord.ownerUid, 45, ['first-drop']).catch(() => {});
+        }
+      } catch (err) {
+        jobRecord.ffmpegProgress = null;
+        const isCancelled = Boolean(jobRecord.cancelRequested) || /cancelled by user/i.test(String(err?.message || ''));
+        if (isCancelled) {
+          jobRecord.status = 'cancelled';
+          jobRecord.stage = 'cancelled';
+          jobRecord.error = 'Generation cancelled by user.';
+          jobRecord.message =
+            jobRecord.completedVersions > 0
+              ? `Cancelled after saving ${jobRecord.completedVersions} completed song(s) to your library.`
+              : 'Generation cancelled. Your credit has been refunded.';
+          pushJobLog(jobRecord, jobRecord.message);
+          notifyJobUpdate(jobRecord, { forcePersist: true, forceWake: true });
+        } else {
+          console.error(`Clout Records job ${jobRecord.jobId} failed:`, err);
+          jobRecord.status = 'failed';
+          jobRecord.stage = 'failed';
+          jobRecord.error = err instanceof Error ? err.message : 'Audio generation failed.';
+          const hasSavedStems = Array.isArray(jobRecord.savedVocalVersions) && jobRecord.savedVocalVersions.length > 0;
+          jobRecord.message = hasSavedStems
+            ? `${jobRecord.error} (Synthesized AI vocal stems are saved — tap Retry Mastering to continue without regenerating vocals.)`
+            : jobRecord.error;
+          pushJobLog(jobRecord, `Error: ${jobRecord.error}`);
+          notifyJobUpdate(jobRecord, { forcePersist: true, forceWake: true });
+        }
+
+        // Refund credit ONLY on initial job failure when 0 songs AND 0 synthesized vocal stems were saved
+        const hasAnyProgress =
+          (jobRecord.completedVersions || 0) > 0 ||
+          (Array.isArray(jobRecord.savedVocalVersions) && jobRecord.savedVocalVersions.length > 0);
+        if (!isRetry && !hasAnyProgress && creditRes) {
+          const w = state.wallets[jobRecord.ownerUid];
+          if (w) {
+            if (creditRes.source === 'free_daily' && w.freeDailyUsed > 0) w.freeDailyUsed -= 1;
+            else w.aiCredits += 1;
+            saveState();
+          }
+        }
+      }
+    });
+  }
+
+  // Active / most recent job lookup so users can leave the studio or restart server and return without losing progress
+  app.get('/api/records/jobs/active', requireAuth, async (req, res) => {
+    await ensureHydrated();
     const uid = req.user.uid;
     const mine = Array.from(jobs.values())
       .filter((j) => j.ownerUid === uid)
@@ -726,23 +1019,77 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
     if (running) {
       return res.json({ job: serializeJobForClient(running) });
     }
-    // Also surface a recently completed job (< 10 min old) if user left and came right back
     const recent = mine[0];
-    if (recent && Date.now() - (Date.parse(recent.updatedAt || recent.createdAt || '') || 0) < 10 * 60 * 1000) {
+    const ageMs = recent ? Date.now() - (Date.parse(recent.updatedAt || recent.createdAt || '') || 0) : Infinity;
+    if (recent && (ageMs < 15 * 60 * 1000 || (recent.status === 'failed' && ageMs < 60 * 60 * 1000 && recent.savedVocalVersions?.length > 0))) {
       return res.json({ job: serializeJobForClient(recent) });
     }
     return res.json({ job: null });
   });
 
-  app.get('/api/records/jobs/:jobId', requireAuth, (req, res) => {
+  // Bounded short-lived long-poll endpoint (`?wait=12&since=<seq>`):
+  // - Never keeps a single HTTP request open for the whole generation (max 15s per poll)
+  // - Keeps Cloud Run Starter Tier's 1.0 vCPU unthrottled while the user watches real FFmpeg progress!
+  app.get('/api/records/jobs/:jobId', requireAuth, async (req, res) => {
+    await ensureHydrated();
     const job = jobs.get(req.params.jobId);
     if (!job || job.ownerUid !== req.user.uid) {
       return res.status(404).json({ error: 'Generation job not found.' });
     }
-    return res.json({ job: serializeJobForClient(job) });
+
+    const waitSec = Math.max(0, Math.min(15, Number(req.query.wait) || 0));
+    const sinceSeq = Number(req.query.since);
+    if (
+      waitSec > 0 &&
+      Number.isFinite(sinceSeq) &&
+      (job.status === 'queued' || job.status === 'running')
+    ) {
+      await waitForJobProgress(job.jobId, sinceSeq, waitSec * 1000);
+    }
+
+    const latest = jobs.get(req.params.jobId) || job;
+    return res.json({ job: serializeJobForClient(latest) });
   });
 
-  app.post('/api/records/jobs/:jobId/cancel', requireAuth, (req, res) => {
+  // Retry FFmpeg mastering (and resume remaining songs) WITHOUT regenerating already-synthesized AI vocals!
+  app.post('/api/records/jobs/:jobId/retry-mastering', requireAuth, async (req, res) => {
+    await ensureHydrated();
+    const job = jobs.get(req.params.jobId);
+    if (!job || job.ownerUid !== req.user.uid) {
+      return res.status(404).json({ error: 'Generation job not found.' });
+    }
+    if (job.status === 'queued' || job.status === 'running') {
+      return res.json({ ok: true, job: serializeJobForClient(job) });
+    }
+    if (!job.generationParams) {
+      return res.status(400).json({ error: 'Saved generation parameters are unavailable for this job. Please start a new generation.' });
+    }
+
+    job.cancelRequested = false;
+    job.status = 'queued';
+    job.stage = 'mastering_exports';
+    job.error = undefined;
+    job.ffmpegProgress = null;
+    const savedCount = Array.isArray(job.savedVocalVersions) ? job.savedVocalVersions.length : 0;
+    job.message =
+      savedCount > 0
+        ? `Retrying FFmpeg mastering using ${savedCount} saved synthesized vocal stem set(s) (no vocal regeneration)...`
+        : 'Resuming song generation from saved checkpoint...';
+    pushJobLog(job, job.message);
+    notifyJobUpdate(job, { forcePersist: true, forceWake: true });
+
+    launchBackgroundGenerationJob(job, {
+      vocalFilePath: null,
+      customBeatPath: null,
+      creditRes: null,
+      isRetry: true,
+    });
+
+    return res.status(202).json({ ok: true, job: serializeJobForClient(job) });
+  });
+
+  app.post('/api/records/jobs/:jobId/cancel', requireAuth, async (req, res) => {
+    await ensureHydrated();
     const job = jobs.get(req.params.jobId);
     if (!job || job.ownerUid !== req.user.uid) {
       return res.status(404).json({ error: 'Generation job not found.' });
@@ -751,16 +1098,17 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
       job.cancelRequested = true;
       job.status = 'cancelled';
       job.stage = 'cancelled';
+      job.ffmpegProgress = null;
       job.message = 'Cancelling generation...';
       pushJobLog(job, 'Cancellation requested by user.');
-      job.updatedAt = new Date().toISOString();
-      saveJobs();
+      notifyJobUpdate(job, { forcePersist: true, forceWake: true });
     }
     return res.json({ ok: true, job: serializeJobForClient(job) });
   });
 
   // 4. User's Studio Song Library (Private & Published), Rename, Regenerate, Publish, Delete
-  app.get('/api/records/songs', requireAuth, (req, res) => {
+  app.get('/api/records/songs', requireAuth, async (req, res) => {
+    await ensureHydrated();
     const uid = req.user.uid;
     const mine = Object.values(state.songs)
       .filter((s) => s.ownerUid === uid)
@@ -769,6 +1117,7 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
   });
 
   app.patch('/api/records/songs/:songId', requireAuth, async (req, res) => {
+    await ensureHydrated();
     const song = state.songs[req.params.songId];
     if (!song) return res.status(404).json({ error: 'Song not found.' });
     if (song.ownerUid !== req.user.uid) return res.status(403).json({ error: 'You can only edit your own songs.' });
@@ -804,7 +1153,7 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
       song.albumId = albumId;
     }
     song.updatedAt = new Date().toISOString();
-    saveState();
+    saveState(song);
 
     if (visibility === 'published') {
       void grantXpAndBadges(req.user.uid, 35, []).catch(() => {});
@@ -813,6 +1162,7 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
   });
 
   app.post('/api/records/songs/:songId/regenerate', requireAuth, async (req, res) => {
+    await ensureHydrated();
     const song = state.songs[req.params.songId];
     if (!song) return res.status(404).json({ error: 'Song not found.' });
     if (song.ownerUid !== req.user.uid) return res.status(403).json({ error: 'Not authorized.' });
@@ -827,17 +1177,19 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
         song,
         versionIndex,
         seedOffset: Math.floor(Math.random() * 100000),
+        persistence,
       });
       song.versions = song.versions.map((v) => (v.versionIndex === versionIndex ? updatedVersion : v));
       song.updatedAt = new Date().toISOString();
-      saveState();
+      saveState(song);
       return res.json({ song, regeneratedVersion: updatedVersion });
     } catch (err) {
       return res.status(400).json({ error: err instanceof Error ? err.message : 'Regeneration failed.' });
     }
   });
 
-  app.delete('/api/records/songs/:songId', requireAuth, (req, res) => {
+  app.delete('/api/records/songs/:songId', requireAuth, async (req, res) => {
+    await ensureHydrated();
     const song = state.songs[req.params.songId];
     if (!song) return res.status(404).json({ error: 'Song not found.' });
     if (song.ownerUid !== req.user.uid) return res.status(403).json({ error: 'Not authorized.' });
@@ -846,18 +1198,20 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
     deleteSongFiles(req.params.songId);
     state.comments = state.comments.filter((c) => c.songId !== req.params.songId);
     saveState();
+    void persistence.deleteSong(req.params.songId);
     return res.json({ ok: true });
   });
 
   // 5. Real Audio Streaming & File Downloads (MP3 / WAV / Isolated Vocals / Isolated Instrumental)
-  // Full HTTP Range support so iPhone Safari <audio> seeking & direct downloads work flawlessly!
-  app.get('/api/records/audio/:songId/:versionIndex', (req, res) => {
+  // Full HTTP Range support + persistent Firestore restoration so iPhone Safari <audio> seeking & direct downloads work even after server restarts!
+  app.get('/api/records/audio/:songId/:versionIndex', async (req, res) => {
+    await ensureHydrated();
     const { songId, versionIndex } = req.params;
     const stem = String(req.query.stem || 'mix');
     const format = String(req.query.format || 'mp3');
     const forceDownload = req.query.download === '1';
 
-    const resolved = resolveSongAudioFile(songId, versionIndex, stem, format);
+    const resolved = await resolveSongAudioFileAsync(songId, versionIndex, stem, format, persistence);
     if (!resolved) {
       return res.status(404).json({ error: 'Audio file not found.' });
     }
@@ -876,10 +1230,11 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    const encodedName = encodeURIComponent(fileName);
     if (forceDownload) {
-      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"; filename*=UTF-8''${encodedName}`);
     } else {
-      res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
+      res.setHeader('Content-Disposition', `inline; filename="${fileName}"; filename*=UTF-8''${encodedName}`);
     }
 
     const range = req.headers.range;
@@ -911,7 +1266,8 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
   });
 
   // 6. AI Voice Authorization Profile (Explicit Consent + Anti-Impersonation + Permanent Delete)
-  app.get('/api/records/voice-profile', requireAuth, (req, res) => {
+  app.get('/api/records/voice-profile', requireAuth, async (req, res) => {
+    await ensureHydrated();
     const profile = state.voiceProfiles[req.user.uid] || null;
     res.json({ voiceProfile: profile && profile.status === 'active' ? profile : null });
   });
@@ -986,7 +1342,8 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
   });
 
   // 7. Music Social Network: Charts, Likes, Comments, Plays, Albums, Competitions, Collabs, Virtual Concerts
-  app.get('/api/records/charts', (req, res) => {
+  app.get('/api/records/charts', async (req, res) => {
+    await ensureHydrated();
     const published = Object.values(state.songs).filter((s) => s.visibility === 'published');
     const score = (s) => (s.promoted ? 500 : 0) + (s.likesCount || 0) * 8 + (s.playsCount || 0) * 2 + (s.commentsCount || 0) * 5;
     const trendingSongs = [...published].sort((a, b) => score(b) - score(a)).slice(0, 30);

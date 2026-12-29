@@ -196,10 +196,23 @@ export interface VersionDspSummary {
   vocalBalanceTrimDb: number;
   instrumentalTrimDb?: number;
   targetMasterLufs: number;
+  masterPeakDb?: number;
+  masterActiveRmsDb?: number;
   syncDelayMs?: number;
   rawReferenceReused?: boolean;
   wavFormat?: string;
   mp3Format?: string;
+}
+
+export interface FfmpegLiveProgress {
+  active: boolean;
+  versionIndex?: number;
+  stepLabel?: string;
+  percent?: number;
+  stepPercent?: number;
+  outTimeSec?: number;
+  totalSec?: number;
+  speed?: string;
 }
 
 export interface SongVersionArtifact {
@@ -256,10 +269,14 @@ export interface StudioSongRecord {
   updatedAt: string;
 }
 
+export type GenerationMode = 'quick_preview' | 'fast_single' | 'studio_triple';
+
 export interface GenerationJobStatus {
   jobId: string;
   ownerUid: string;
   title?: string;
+  generationMode?: GenerationMode;
+  targetVersionsCount?: number;
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
   stage:
     | 'queued'
@@ -276,7 +293,13 @@ export interface GenerationJobStatus {
     | 'cancelled'
     | 'failed';
   progress: number; // 0..100
+  progressSeq?: number;
   completedVersions?: number;
+  savedVocalVersions?: number[];
+  canRetryMastering?: boolean;
+  canResume?: boolean;
+  ffmpegProgress?: FfmpegLiveProgress | null;
+  stageTimings?: Record<string, unknown>;
   message: string;
   logs: string[];
   songId?: string;
@@ -284,6 +307,7 @@ export interface GenerationJobStatus {
   error?: string;
   startedAt?: string;
   elapsedSec?: number;
+  estimatedRemainingSec?: number;
   createdAt: string;
   updatedAt: string;
 }

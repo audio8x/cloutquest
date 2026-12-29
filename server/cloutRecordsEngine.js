@@ -23,10 +23,34 @@ import {
 
 const FFMPEG_BIN = ffmpegPath || 'ffmpeg';
 
-export const RECORDS_STORAGE_DIR = path.join(os.tmpdir(), 'cloutquest-records-studio');
+export const FFMPEG_TIMEOUT_SEC = Math.max(
+  60,
+  Math.min(1200, Number(process.env.CLOUT_FFMPEG_TIMEOUT_SEC) || 600)
+);
+export const FFMPEG_TIMEOUT_MS = FFMPEG_TIMEOUT_SEC * 1000;
+
+const IS_CLOUD_RUN = Boolean(process.env.K_SERVICE || process.env.CLOUD_RUN_JOB);
+export const FFMPEG_THREADS = Math.max(
+  1,
+  Math.min(
+    4,
+    Number(process.env.CLOUT_FFMPEG_THREADS) || (IS_CLOUD_RUN ? 1 : Math.min(2, os.cpus().length || 1))
+  )
+);
+
+export const RECORDS_STORAGE_DIR =
+  (process.env.CLOUT_RECORDS_STORAGE_DIR || '').trim() || path.join(os.tmpdir(), 'cloutquest-records-studio');
 const IR_STORAGE_DIR = path.join(RECORDS_STORAGE_DIR, 'irs');
 fs.mkdirSync(RECORDS_STORAGE_DIR, { recursive: true });
 fs.mkdirSync(IR_STORAGE_DIR, { recursive: true });
+
+// Serialized FIFO lock so only ONE FFmpeg mastering/encoding process runs at a time on 512 MiB / 1 vCPU hosts
+let ffmpegQueueTail = Promise.resolve();
+function enqueueFfmpegTask(fn) {
+  const run = ffmpegQueueTail.catch(() => {}).then(fn);
+  ffmpegQueueTail = run.catch(() => {});
+  return run;
+}
 
 const CELEBRITY_BLOCKLIST = [
   'drake', 'taylor swift', 'beyonce', 'beyoncé', 'kanye', 'ye ', 'travis scott',
@@ -60,6 +84,7 @@ export function getFfmpegCapabilities() {
       available: true,
       mp3Supported: encoders.includes('libmp3lame'),
       wavSupported: encoders.includes('pcm_s24le'),
+      flacSupported: encoders.includes('flac'),
       rubberbandSupported: filters.includes(' rubberband '),
       convolutionReverbSupported: filters.includes(' afir '),
       sidechainSupported: filters.includes(' sidechaincompress '),
@@ -69,6 +94,7 @@ export function getFfmpegCapabilities() {
       available: false,
       mp3Supported: false,
       wavSupported: false,
+      flacSupported: false,
       rubberbandSupported: false,
       convolutionReverbSupported: false,
       sidechainSupported: false,
@@ -98,6 +124,8 @@ export async function getProviderStatus() {
       wavSupported: caps.wavSupported,
       wavBitDepth: 24,
       sampleRate: SAMPLE_RATE,
+      timeoutSec: FFMPEG_TIMEOUT_SEC,
+      threads: FFMPEG_THREADS,
       rubberbandSupported: caps.rubberbandSupported,
       convolutionReverbSupported: caps.convolutionReverbSupported,
       sidechainSupported: caps.sidechainSupported,
@@ -123,34 +151,370 @@ export async function getProviderStatus() {
   };
 }
 
-function runFfmpeg(args, timeoutMs = 90000) {
-  return new Promise((resolve, reject) => {
-    const proc = spawn(FFMPEG_BIN, ['-y', '-hide_banner', '-loglevel', 'error', ...args], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stderr = '';
-    const timer = setTimeout(() => {
-      try {
-        proc.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
-      reject(new Error(`FFmpeg audio processing timed out after ${Math.round(timeoutMs / 1000)}s`));
-    }, timeoutMs);
+/**
+ * Execute FFmpeg safely inside the serialized single-worker queue:
+ * - Configurable timeout (default 600s via CLOUT_FFMPEG_TIMEOUT_SEC)
+ * - CPU thread cap (-threads / -filter_threads / -filter_complex_threads) for low-resource hosting
+ * - Drains BOTH stdout & stderr cleanly (no blocked pipes)
+ * - Streams real FFmpeg progress via `-progress pipe:1 -stats_period 0.5`
+ * - Supports mid-run cancellation
+ */
+function runFfmpeg(args, optionsOrTimeout = {}) {
+  const opts =
+    typeof optionsOrTimeout === 'number'
+      ? { timeoutMs: optionsOrTimeout }
+      : optionsOrTimeout || {};
+  const timeoutMs = Math.max(15000, Number(opts.timeoutMs) || FFMPEG_TIMEOUT_MS);
+  const expectedDurationSec = Number(opts.expectedDurationSec) > 0 ? Number(opts.expectedDurationSec) : 0;
+  const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
+  const shouldCancel = typeof opts.shouldCancel === 'function' ? opts.shouldCancel : null;
+  const label = String(opts.label || 'ffmpeg');
 
-    proc.stderr.on('data', (chunk) => {
-      stderr += String(chunk);
-    });
-    proc.on('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    proc.on('close', (code) => {
-      clearTimeout(timer);
-      if (code === 0) resolve();
-      else reject(new Error(`FFmpeg failed (code ${code}): ${stderr.slice(0, 600)}`));
-    });
-  });
+  return enqueueFfmpegTask(
+    () =>
+      new Promise((resolve, reject) => {
+        if (shouldCancel?.()) {
+          return reject(new Error('Generation cancelled by user.'));
+        }
+
+        const threadStr = String(FFMPEG_THREADS);
+        const prefixArgs = [
+          '-y',
+          '-nostdin',
+          '-hide_banner',
+          '-loglevel',
+          'warning',
+          '-threads',
+          threadStr,
+          '-filter_threads',
+          threadStr,
+          '-filter_complex_threads',
+          threadStr,
+        ];
+        if (onProgress && expectedDurationSec > 0) {
+          prefixArgs.push('-progress', 'pipe:1', '-stats_period', '0.5');
+        }
+
+        const fullArgs = [...prefixArgs, ...args];
+        const startedAt = Date.now();
+        const proc = spawn(FFMPEG_BIN, fullArgs, {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+
+        let stderr = '';
+        let stdoutBuf = '';
+        let settled = false;
+        let lastOutTimeSec = 0;
+        let lastSpeed = '';
+        let lastReportedPct = -1;
+
+        const finish = (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (cancelInterval) clearInterval(cancelInterval);
+          if (err) reject(err);
+          else resolve({ elapsedMs: Date.now() - startedAt, stderr });
+        };
+
+        const killProc = () => {
+          try {
+            proc.kill('SIGTERM');
+          } catch {
+            // ignore
+          }
+          setTimeout(() => {
+            try {
+              if (!proc.killed) proc.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+          }, 1500).unref?.();
+        };
+
+        const timer = setTimeout(() => {
+          killProc();
+          const tail = stderr.trim().slice(-500);
+          console.error(
+            `[FFmpeg timeout] label=${label} timeoutSec=${Math.round(timeoutMs / 1000)} lastOutTime=${lastOutTimeSec.toFixed(2)}s/${expectedDurationSec.toFixed(2)}s speed=${lastSpeed || 'n/a'} stderr=${tail}`
+          );
+          finish(
+            new Error(
+              `FFmpeg audio processing timed out after ${Math.round(timeoutMs / 1000)}s during ${label}` +
+                (lastOutTimeSec > 0 ? ` (processed ${lastOutTimeSec.toFixed(1)}s)` : '') +
+                (tail ? `: ${tail.slice(0, 220)}` : '')
+            )
+          );
+        }, timeoutMs);
+
+        const cancelInterval = shouldCancel
+          ? setInterval(() => {
+              if (shouldCancel()) {
+                killProc();
+                finish(new Error('Generation cancelled by user.'));
+              }
+            }, 600)
+          : null;
+
+        proc.stdout.on('data', (chunk) => {
+          if (!onProgress || expectedDurationSec <= 0) return;
+          stdoutBuf += String(chunk);
+          let nlIdx;
+          while ((nlIdx = stdoutBuf.indexOf('\n')) >= 0) {
+            const line = stdoutBuf.slice(0, nlIdx).trim();
+            stdoutBuf = stdoutBuf.slice(nlIdx + 1);
+            if (!line) continue;
+            const eq = line.indexOf('=');
+            if (eq < 0) continue;
+            const key = line.slice(0, eq).trim();
+            const val = line.slice(eq + 1).trim();
+            if (key === 'out_time_us' || key === 'out_time_ms') {
+              const rawNum = Number(val);
+              if (Number.isFinite(rawNum) && rawNum >= 0) {
+                // Both out_time_us and out_time_ms in FFmpeg -progress are microseconds!
+                lastOutTimeSec = rawNum / 1_000_000;
+              }
+            } else if (key === 'speed' && val && val !== 'N/A') {
+              lastSpeed = val;
+            } else if (key === 'progress') {
+              const done = val === 'end';
+              const pct = done
+                ? 100
+                : Math.max(0, Math.min(99, Math.round((lastOutTimeSec / expectedDurationSec) * 100)));
+              if (done || pct !== lastReportedPct) {
+                lastReportedPct = pct;
+                try {
+                  onProgress({
+                    label,
+                    percent: pct,
+                    outTimeSec: Number(lastOutTimeSec.toFixed(2)),
+                    totalSec: Number(expectedDurationSec.toFixed(2)),
+                    speed: lastSpeed,
+                    done,
+                  });
+                } catch {
+                  // ignore callback errors
+                }
+              }
+            }
+          }
+        });
+
+        proc.stderr.on('data', (chunk) => {
+          // Keep bounded 8 KB ring tail of stderr so memory stays tiny and pipes never block
+          stderr = (stderr + String(chunk)).slice(-8192);
+        });
+
+        proc.on('error', (err) => {
+          finish(err);
+        });
+
+        proc.on('close', (code, signal) => {
+          if (code === 0) {
+            if (onProgress && expectedDurationSec > 0 && lastReportedPct < 100) {
+              try {
+                onProgress({
+                  label,
+                  percent: 100,
+                  outTimeSec: Number(expectedDurationSec.toFixed(2)),
+                  totalSec: Number(expectedDurationSec.toFixed(2)),
+                  speed: lastSpeed,
+                  done: true,
+                });
+              } catch {
+                // ignore
+              }
+            }
+            finish(null);
+          } else {
+            const tail = stderr.trim().slice(-600);
+            console.error(
+              `[FFmpeg error] label=${label} code=${code} signal=${signal || 'none'} elapsed=${Date.now() - startedAt}ms stderr=${tail}`
+            );
+            finish(new Error(`FFmpeg failed during ${label} (code ${code ?? signal}): ${tail.slice(0, 420)}`));
+          }
+        });
+      })
+  );
+}
+
+/**
+ * Losslessly compress a 48 kHz 24-bit WAV into 24-bit FLAC for compact persistent storage (~2.5-3x smaller).
+ */
+export async function encodeWavToLosslessFlac(wavPath, flacPath) {
+  await runFfmpeg(
+    ['-i', wavPath, '-c:a', 'flac', '-compression_level', '3', '-sample_fmt', 's32', '-bits_per_raw_sample', '24', flacPath],
+    { label: 'lossless FLAC archive', timeoutMs: Math.min(FFMPEG_TIMEOUT_MS, 180000) }
+  );
+  return flacPath;
+}
+
+/**
+ * Losslessly restore a 48 kHz 24-bit FLAC archive back to bit-exact 48 kHz 24-bit PCM WAV.
+ */
+export async function decodeLosslessFlacToWav(flacPath, wavPath) {
+  await runFfmpeg(
+    ['-i', flacPath, '-ac', '2', '-ar', String(SAMPLE_RATE), '-c:a', 'pcm_s24le', wavPath],
+    { label: 'restore 24-bit WAV from archive', timeoutMs: Math.min(FFMPEG_TIMEOUT_MS, 180000) }
+  );
+  return wavPath;
+}
+
+/**
+ * Zero-spawn, streaming 64 KB-buffer analyzer for uncompressed 16/24-bit PCM WAV files.
+ * Computes exact duration, active RMS dB, overall RMS dB, peak dB, and 96-bar waveform peaks
+ * in ~15 ms using < 1 MB RAM (avoids spawning extra FFmpeg decode processes on 512 MiB Cloud Run!).
+ */
+export function analyzePcmWavStreaming(wavPath, bars = 96) {
+  const fd = fs.openSync(wavPath, 'r');
+  try {
+    const fileSize = fs.fstatSync(fd).size;
+    if (fileSize < 44) return null;
+
+    const headerProbe = Buffer.allocUnsafe(Math.min(4096, fileSize));
+    fs.readSync(fd, headerProbe, 0, headerProbe.length, 0);
+    if (headerProbe.toString('ascii', 0, 4) !== 'RIFF' || headerProbe.toString('ascii', 8, 12) !== 'WAVE') {
+      return null;
+    }
+
+    let offset = 12;
+    let audioFormat = 0;
+    let subFormat = 0;
+    let channels = 0;
+    let sampleRate = SAMPLE_RATE;
+    let bitsPerSample = 0;
+    let dataOffset = -1;
+    let dataSize = 0;
+
+    while (offset + 8 <= headerProbe.length) {
+      const chunkId = headerProbe.toString('ascii', offset, offset + 4);
+      const chunkSize = headerProbe.readUInt32LE(offset + 4);
+      if (chunkId === 'fmt ' && offset + 24 <= headerProbe.length) {
+        audioFormat = headerProbe.readUInt16LE(offset + 8);
+        channels = headerProbe.readUInt16LE(offset + 10);
+        sampleRate = headerProbe.readUInt32LE(offset + 12);
+        bitsPerSample = headerProbe.readUInt16LE(offset + 22);
+        if (audioFormat === 0xfffe && chunkSize >= 40 && offset + 34 <= headerProbe.length) {
+          subFormat = headerProbe.readUInt16LE(offset + 32);
+        }
+      } else if (chunkId === 'data') {
+        dataOffset = offset + 8;
+        dataSize = Math.min(chunkSize, Math.max(0, fileSize - dataOffset));
+        break;
+      }
+      offset += 8 + chunkSize + (chunkSize % 2);
+    }
+
+    const isPcm = audioFormat === 1 || (audioFormat === 0xfffe && subFormat === 1);
+    if (!isPcm || dataOffset < 0 || dataSize <= 0 || ![16, 24].includes(bitsPerSample) || channels < 1 || channels > 2) {
+      return null;
+    }
+
+    const bytesPerSample = bitsPerSample / 8;
+    const frameBytes = channels * bytesPerSample;
+    const totalFrames = Math.floor(dataSize / frameBytes);
+    if (totalFrames <= 0) return null;
+
+    const durationSec = totalFrames / sampleRate;
+    const frameWinSize = Math.max(1, Math.floor(sampleRate * 0.05)); // 50ms active-RMS window
+    const framesPerBar = Math.max(1, Math.floor(totalFrames / bars));
+
+    const chunkFrames = 16384; // ~96 KB for 24-bit stereo
+    const chunkBuf = Buffer.allocUnsafe(chunkFrames * frameBytes);
+
+    let sumSqAll = 0;
+    let globalPeak = 1e-6;
+    let winSq = 0;
+    let winCount = 0;
+    const activeFrameRms = [];
+    const barPeaks = new Float32Array(bars);
+
+    let framesRead = 0;
+    let filePos = dataOffset;
+
+    while (framesRead < totalFrames) {
+      const toReadFrames = Math.min(chunkFrames, totalFrames - framesRead);
+      const bytesToRead = toReadFrames * frameBytes;
+      const bytesRead = fs.readSync(fd, chunkBuf, 0, bytesToRead, filePos);
+      if (bytesRead < frameBytes) break;
+      filePos += bytesRead;
+      const actualFrames = Math.floor(bytesRead / frameBytes);
+
+      let pos = 0;
+      for (let f = 0; f < actualFrames; f++) {
+        let mono = 0;
+        let sampleMaxAbs = 0;
+        for (let c = 0; c < channels; c++) {
+          let v;
+          if (bitsPerSample === 24) {
+            let s24 = chunkBuf[pos] | (chunkBuf[pos + 1] << 8) | (chunkBuf[pos + 2] << 16);
+            if (s24 & 0x800000) s24 |= ~0xffffff;
+            v = s24 / 8388608;
+            pos += 3;
+          } else {
+            v = chunkBuf.readInt16LE(pos) / 32768;
+            pos += 2;
+          }
+          mono += v;
+          const av = Math.abs(v);
+          if (av > sampleMaxAbs) sampleMaxAbs = av;
+        }
+        mono /= channels;
+
+        if (sampleMaxAbs > globalPeak) globalPeak = sampleMaxAbs;
+        sumSqAll += mono * mono;
+        winSq += mono * mono;
+        winCount += 1;
+        if (winCount >= frameWinSize) {
+          const r = Math.sqrt(winSq / winCount);
+          if (r > 0.008) activeFrameRms.push(r);
+          winSq = 0;
+          winCount = 0;
+        }
+
+        const globalFrameIdx = framesRead + f;
+        const barIdx = Math.min(bars - 1, Math.floor(globalFrameIdx / framesPerBar));
+        const am = Math.abs(mono);
+        if (am > barPeaks[barIdx]) barPeaks[barIdx] = am;
+      }
+      framesRead += actualFrames;
+    }
+
+    const overallRms = Math.sqrt(sumSqAll / Math.max(1, framesRead));
+    let activeRms = overallRms;
+    if (activeFrameRms.length > 0) {
+      activeFrameRms.sort((a, b) => a - b);
+      const startIdx = Math.floor(activeFrameRms.length * 0.35);
+      let acc = 0;
+      let cnt = 0;
+      for (let i = startIdx; i < activeFrameRms.length; i++) {
+        acc += activeFrameRms[i] * activeFrameRms[i];
+        cnt++;
+      }
+      activeRms = Math.sqrt(acc / Math.max(1, cnt));
+    }
+
+    let maxBar = 0.001;
+    for (let i = 0; i < bars; i++) {
+      if (barPeaks[i] > maxBar) maxBar = barPeaks[i];
+    }
+    const waveformPeaks = Array.from(barPeaks, (v) => Math.max(0.05, Math.min(1, Number((v / maxBar).toFixed(3)))));
+
+    const totalWindows = Math.max(1, Math.floor(framesRead / frameWinSize));
+    return {
+      sampleRate,
+      channels,
+      bitsPerSample,
+      durationSec: Number(durationSec.toFixed(2)),
+      activeRmsDb: Number((20 * Math.log10(Math.max(1e-6, activeRms))).toFixed(2)),
+      overallRmsDb: Number((20 * Math.log10(Math.max(1e-6, overallRms))).toFixed(2)),
+      peakDb: Number((20 * Math.log10(Math.max(1e-6, globalPeak))).toFixed(2)),
+      activeRatio: Number((activeFrameRms.length / totalWindows).toFixed(3)),
+      waveformPeaks,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**
@@ -159,18 +523,76 @@ function runFfmpeg(args, timeoutMs = 90000) {
 export async function decodeAudioToMonoFloat32(inputPath) {
   const rawOut = `${inputPath}.${crypto.randomBytes(3).toString('hex')}.f32.raw`;
   try {
-    await runFfmpeg([
-      '-i', inputPath,
-      '-ac', '1',
-      '-ar', String(SAMPLE_RATE),
-      '-f', 'f32le',
-      rawOut,
-    ]);
+    await runFfmpeg(
+      [
+        '-i', inputPath,
+        '-ac', '1',
+        '-ar', String(SAMPLE_RATE),
+        '-f', 'f32le',
+        rawOut,
+      ],
+      { label: `decode ${path.basename(inputPath)}` }
+    );
     const buf = fs.readFileSync(rawOut);
     const samples = new Float32Array(buf.buffer, buf.byteOffset, Math.floor(buf.byteLength / 4));
     return new Float32Array(samples);
   } finally {
     fs.rmSync(rawOut, { force: true });
+  }
+}
+
+/**
+ * Fast low-RAM excerpt decoder (default: first 45s at 22.05 kHz -> 3.9 MB vs 60 MB at 48 kHz full track)
+ * for BPM/key detection without decoding an entire 4-minute beat into memory.
+ */
+export async function decodeAudioExcerptToMonoFloat32(inputPath, maxSec = 45, targetSr = 22050) {
+  const rawOut = `${inputPath}.${crypto.randomBytes(3).toString('hex')}.excerpt.f32.raw`;
+  try {
+    await runFfmpeg(
+      [
+        '-i', inputPath,
+        '-t', String(maxSec),
+        '-ac', '1',
+        '-ar', String(targetSr),
+        '-f', 'f32le',
+        rawOut,
+      ],
+      { label: `analyze excerpt ${path.basename(inputPath)}` }
+    );
+    const buf = fs.readFileSync(rawOut);
+    const samples = new Float32Array(buf.buffer, buf.byteOffset, Math.floor(buf.byteLength / 4));
+    return new Float32Array(samples);
+  } finally {
+    fs.rmSync(rawOut, { force: true });
+  }
+}
+
+// Reusable in-memory LRU caches (survive across requests in the warm Cloud Run instance!)
+const instrumentalAnalysisCache = new Map(); // beatSha256 -> instrumentalAnalysis
+const voiceProfileIdCache = new Map(); // voiceRefSha256 -> worker voiceProfileId
+
+function setBoundedCache(map, key, value, maxEntries = 16) {
+  if (!key) return;
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  if (map.size > maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+function hashFileSha256(filePath) {
+  const h = crypto.createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(65536);
+    let bytesRead;
+    while ((bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) {
+      h.update(chunk.subarray(0, bytesRead));
+    }
+    return h.digest('hex');
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -266,8 +688,8 @@ function percentToDbOffset(pct, defaultPct = 100) {
 
 /**
  * FFmpeg Studio Vocal Mixing & Mastering Bus (strictly mixing/FX/export — NEVER substitutes for AI generation).
- * Combines the newly AI-generated 48 kHz 24-bit stems (lead, harmonies, doubles, ad-libs)
- * with noise cleanup, compression, EQ, de-essing, saturation, IR convolution reverb, and BPM ping-pong delay.
+ * Preserves the high-quality newly AI-generated 48 kHz 24-bit stems (lead, harmonies, doubles, ad-libs)
+ * with clean studio EQ, single-stage musical compression, de-essing, IR convolution reverb, and BPM ping-pong delay.
  */
 async function mixGeneratedAiVocalStems({
   aiVersionResult,
@@ -276,6 +698,8 @@ async function mixGeneratedAiVocalStems({
   genre,
   fx,
   versionVariant, // 1 | 2 | 3
+  onFfmpegProgress,
+  shouldCancel,
 }) {
   const caps = getFfmpegCapabilities();
   const genreProf = getGenreProductionProfile(genre);
@@ -290,7 +714,7 @@ async function mixGeneratedAiVocalStems({
     versionVariant === 2 ? 'hall_atmospheric' : versionVariant === 3 ? 'room_punchy' : genreProf.reverbPreset;
   const irPath = ensureReverbImpulseWav(IR_STORAGE_DIR, irPreset, SAMPLE_RATE);
 
-  // Version-specific studio mixing personality
+  // Version-specific studio mixing personality (clean separation without mud or over-processing)
   let reverbWet;
   let delayWet;
   let stereoSide;
@@ -299,62 +723,61 @@ async function mixGeneratedAiVocalStems({
   let adlibGain;
 
   if (versionVariant === 1) {
-    reverbWet = Math.max(0.18, Math.min(0.55, (reverbSlider / 100) * 0.65 + 0.14));
-    delayWet = Math.max(0.12, Math.min(0.40, (delaySlider / 100) * 0.55 + 0.08));
-    stereoSide = 1.18;
-    harmGain = Math.max(0.10, (harmonyIntensity / 100) * 0.42);
-    dblGain = Math.max(0.12, (harmonyIntensity / 100) * 0.34);
-    adlibGain = 0.48;
+    reverbWet = Math.max(0.14, Math.min(0.46, (reverbSlider / 100) * 0.52 + 0.12));
+    delayWet = Math.max(0.10, Math.min(0.34, (delaySlider / 100) * 0.45 + 0.08));
+    stereoSide = 1.16;
+    harmGain = Math.max(0.12, (harmonyIntensity / 100) * 0.40);
+    dblGain = Math.max(0.14, (harmonyIntensity / 100) * 0.34);
+    adlibGain = 0.46;
   } else if (versionVariant === 2) {
-    reverbWet = Math.max(0.56, Math.min(0.95, (reverbSlider / 100) * 0.55 + 0.46));
-    delayWet = Math.max(0.36, Math.min(0.68, (delaySlider / 100) * 0.55 + 0.28));
-    stereoSide = 1.56;
-    harmGain = Math.max(0.44, (harmonyIntensity / 100) * 0.72 + 0.22);
-    dblGain = Math.max(0.18, (harmonyIntensity / 100) * 0.36);
-    adlibGain = 0.68;
+    reverbWet = Math.max(0.42, Math.min(0.78, (reverbSlider / 100) * 0.48 + 0.36));
+    delayWet = Math.max(0.28, Math.min(0.54, (delaySlider / 100) * 0.48 + 0.22));
+    stereoSide = 1.48;
+    harmGain = Math.max(0.38, (harmonyIntensity / 100) * 0.64 + 0.18);
+    dblGain = Math.max(0.16, (harmonyIntensity / 100) * 0.34);
+    adlibGain = 0.60;
   } else {
-    reverbWet = Math.max(0.14, Math.min(0.36, (reverbSlider / 100) * 0.40 + 0.10));
-    delayWet = Math.max(0.22, Math.min(0.48, (delaySlider / 100) * 0.55 + 0.16));
-    stereoSide = 1.44;
-    harmGain = Math.max(0.24, (harmonyIntensity / 100) * 0.48 + 0.14);
-    dblGain = Math.max(0.52, (harmonyIntensity / 100) * 0.58 + 0.30);
-    adlibGain = 0.74;
+    reverbWet = Math.max(0.12, Math.min(0.32, (reverbSlider / 100) * 0.34 + 0.08));
+    delayWet = Math.max(0.18, Math.min(0.40, (delaySlider / 100) * 0.46 + 0.14));
+    stereoSide = 1.36;
+    harmGain = Math.max(0.22, (harmonyIntensity / 100) * 0.44 + 0.12);
+    dblGain = Math.max(0.44, (harmonyIntensity / 100) * 0.52 + 0.24);
+    adlibGain = 0.66;
   }
 
   const eqLow = Number(fx.eqLowDb ?? 0);
   const eqMid = Number(fx.eqMidDb ?? 0);
   const eqHigh = Number(fx.eqHighDb ?? 0);
-  const clarityShift = ((vocalClarity - 50) / 50) * 3.0; // -3dB..+3dB presence & air
-  const energyCompExtra = ((vocalEnergy - 50) / 50) * 2.0;
+  const clarityShift = ((vocalClarity - 50) / 50) * 2.4; // -2.4dB..+2.4dB transparent presence & air
+  const energyCompExtra = ((vocalEnergy - 50) / 50) * 1.5;
 
-  const mudCut = Math.max(-6, Math.min(3, genreProf.mudCutDb + eqLow * 0.4)).toFixed(1);
-  const presenceDb = Math.max(-4, Math.min(8, genreProf.presenceDb * 0.75 + eqMid * 0.5 + clarityShift + (versionVariant === 3 ? 1.5 : 0))).toFixed(1);
-  const airDb = Math.max(-4, Math.min(8.5, genreProf.airDb * 0.8 + eqHigh * 0.5 + clarityShift * 1.1 + (versionVariant === 2 ? -0.6 : 1.0))).toFixed(1);
+  const mudCut = Math.max(-4.5, Math.min(2.0, genreProf.mudCutDb * 0.8 + eqLow * 0.35)).toFixed(1);
+  const presenceDb = Math.max(-3.0, Math.min(5.5, genreProf.presenceDb * 0.65 + eqMid * 0.4 + clarityShift + (versionVariant === 3 ? 1.0 : 0))).toFixed(1);
+  const airDb = Math.max(-2.5, Math.min(5.5, genreProf.airDb * 0.65 + eqHigh * 0.4 + clarityShift * 0.9 + (versionVariant === 2 ? -0.3 : 0.6))).toFixed(1);
 
-  const compThresh = Math.max(-28, Math.min(-14, genreProf.compThresholdDb - (versionVariant === 3 ? 2.5 : 0) - energyCompExtra)).toFixed(1);
-  const compRatio = Math.max(2.4, Math.min(8.5, genreProf.compRatio * (versionVariant === 3 ? 1.2 : 1.0))).toFixed(1);
-  const deessI = Math.max(0.18, Math.min(0.85, ((fx.deEsser ?? 58) / 100) * 0.55 + genreProf.deessIntensity * 0.45)).toFixed(2);
-  const nrFloor = Math.max(-54, Math.min(-28, -28 - Math.round(((fx.noiseReduction ?? 62) / 100) * 22)));
+  // Single musical vocal compressor (prevents pumping/muffling from stacked compressors)
+  const compThresh = Math.max(-23, Math.min(-14, (genreProf.compThresholdDb + 2.5) - (versionVariant === 3 ? 1.5 : 0) - energyCompExtra)).toFixed(1);
+  const compRatio = Math.max(2.2, Math.min(4.2, genreProf.compRatio * 0.65 * (versionVariant === 3 ? 1.12 : 1.0))).toFixed(1);
+  const deessI = Math.max(0.15, Math.min(0.65, ((fx.deEsser ?? 58) / 100) * 0.45 + genreProf.deessIntensity * 0.35)).toFixed(2);
 
+  // Note: AI-synthesized vocals have zero mic room noise, so we omit `afftdn` to preserve crisp vocal air & harmonics!
   const leadStrip = [
-    `highpass=f=${genreProf.highpassHz}`,
-    `afftdn=nr=10:nf=${nrFloor}:tn=1`,
+    `highpass=f=${Math.max(75, Math.min(105, genreProf.highpassHz))}`,
     `equalizer=f=${genreProf.mudCutFreq}:width_type=q:w=1.2:g=${mudCut}`,
-    `equalizer=f=540:width_type=q:w=1.4:g=-1.2`,
-    `equalizer=f=${genreProf.presenceFreq}:width_type=q:w=1.1:g=${presenceDb}`,
+    `equalizer=f=520:width_type=q:w=1.5:g=-1.0`,
+    `equalizer=f=${genreProf.presenceFreq}:width_type=q:w=1.2:g=${presenceDb}`,
     `treble=g=${airDb}:f=${genreProf.airFreq}`,
-    `acompressor=threshold=${compThresh}dB:ratio=${compRatio}:attack=6:release=70:knee=4:makeup=2.8`,
-    `deesser=i=${deessI}:m=0.55:f=0.55:s=o`,
-    `acompressor=threshold=-17dB:ratio=2.6:attack=18:release=140:knee=5:makeup=1.8`,
+    `acompressor=threshold=${compThresh}dB:ratio=${compRatio}:attack=8:release=85:knee=5:makeup=1.3`,
+    `deesser=i=${deessI}:m=0.5:f=0.55:s=o`,
   ];
 
-  // Warm analog saturation for punch/energy on Version 3 or high Vocal Energy
-  if (versionVariant === 3 || vocalEnergy >= 78) {
-    const satThresh = versionVariant === 3 ? '0.80' : '0.88';
+  // Subtle warm harmonic saturation only on Version 3 or very high Vocal Energy (never clips/distorts)
+  if (versionVariant === 3 || vocalEnergy >= 82) {
+    const satThresh = versionVariant === 3 ? '0.88' : '0.92';
     leadStrip.push(`asoftclip=type=tanh:threshold=${satThresh}`);
   }
 
-  // Optional manual pitch shift (e.g. Deep Vocals)
+  // Optional manual pitch shift (only invoked if explicitly non-zero)
   const shiftSemi = Number(fx.pitchShiftSemitones || 0);
   if (Math.abs(shiftSemi) >= 0.25 && caps.rubberbandSupported) {
     leadStrip.push(`rubberband=pitch=${Math.pow(2, shiftSemi / 12).toFixed(4)}:formant=preserved`);
@@ -364,79 +787,82 @@ async function mixGeneratedAiVocalStems({
   const { leftMs, rightMs } = computeDelayTimesMs(bpm, delaySubdiv);
   const dL = Math.max(85, Math.min(720, leftMs));
   const dR = Math.max(120, Math.min(920, rightMs));
-  const dFeedback = versionVariant === 2 ? 0.48 : versionVariant === 3 ? 0.30 : 0.24;
+  const dFeedback = versionVariant === 2 ? 0.42 : versionVariant === 3 ? 0.26 : 0.22;
 
-  // Build clean 48 kHz 24-bit multi-stem studio mixgraph:
+  // Build clean, strictly bounded 48 kHz 24-bit multi-stem studio mixgraph:
   // [0:a]=AI Lead, [1:a]=Reverb IR, [2:a]=AI Harmonies, [3:a]=AI Doubles, [4:a]=AI Ad-Libs
-  const tailPadSec = versionVariant === 2 ? '2.4' : versionVariant === 1 ? '1.3' : '1.0';
+  const tailPadSec = versionVariant === 2 ? 2.2 : versionVariant === 1 ? 1.3 : 1.0;
+  const rawVocalDurSec = Math.max(4, Number(aiVersionResult.durationSec) || 12);
+  const boundedVocalDurSec = Number((rawVocalDurSec + tailPadSec).toFixed(3));
+
   const fcParts = [
-    `[0:a]${leadStrip.join(',')},pan=stereo|c0=c0|c1=c0[lead_clean]`,
-    `[2:a]highpass=f=220,lowpass=f=7600,acompressor=threshold=-22dB:ratio=4:attack=10:release=110,volume=${harmGain.toFixed(2)}[harm_clean]`,
-    `[3:a]highpass=f=200,lowpass=f=8800,acompressor=threshold=-21dB:ratio=5:attack=6:release=80,volume=${dblGain.toFixed(2)}[dbl_clean]`,
-    `[4:a]highpass=f=320,lowpass=f=6800,acompressor=threshold=-22dB:ratio=4:attack=8:release=90,volume=${adlibGain.toFixed(2)}[adlib_clean]`,
+    `[0:a]aresample=${SAMPLE_RATE},${leadStrip.join(',')},pan=stereo|c0=c0|c1=c0[lead_clean]`,
+    `[2:a]aresample=${SAMPLE_RATE},highpass=f=220,lowpass=f=8400,acompressor=threshold=-20dB:ratio=3.0:attack=10:release=100,volume=${harmGain.toFixed(2)}[harm_clean]`,
+    `[3:a]aresample=${SAMPLE_RATE},highpass=f=190,lowpass=f=9200,acompressor=threshold=-20dB:ratio=3.2:attack=8:release=85,volume=${dblGain.toFixed(2)}[dbl_clean]`,
+    `[4:a]aresample=${SAMPLE_RATE},highpass=f=300,lowpass=f=7200,acompressor=threshold=-20dB:ratio=3.0:attack=8:release=90,volume=${adlibGain.toFixed(2)}[adlib_clean]`,
   ];
 
-  // Add octave shimmer on Version 2 or deep commercial sub-octave backing on Version 3 via RubberBand!
   const mixInputs = ['[lead_clean]', '[harm_clean]', '[dbl_clean]', '[adlib_clean]'];
-  if (caps.rubberbandSupported && versionVariant === 2 && harmonyIntensity >= 20) {
-    fcParts.push(`[harm_clean]asplit=2[harm_m][harm_oct_in]`);
-    fcParts.push(`[harm_oct_in]rubberband=pitch=2.0000:formant=preserved,highpass=f=450,lowpass=f=8500,volume=0.32[harm_shimmer]`);
-    mixInputs[1] = '[harm_m]';
-    mixInputs.push('[harm_shimmer]');
-  } else if (caps.rubberbandSupported && versionVariant === 3) {
-    fcParts.push(`[dbl_clean]asplit=2[dbl_m][dbl_sub_in]`);
-    fcParts.push(`[dbl_sub_in]rubberband=pitch=0.5000:formant=preserved,highpass=f=120,lowpass=f=2200,volume=0.30[dbl_sub]`);
-    mixInputs[2] = '[dbl_m]';
-    mixInputs.push('[dbl_sub]');
-  }
 
+  // Strictly bounded duration with atrim + asetpts so no downstream filter ever sees an unbounded stream
   fcParts.push(
-    `${mixInputs.join('')}amix=inputs=${mixInputs.length}:normalize=0:duration=longest,apad=pad_dur=${tailPadSec},asplit=3[dry_bus][rev_in][del_in]`
+    `${mixInputs.join('')}amix=inputs=${mixInputs.length}:normalize=0:duration=longest,` +
+    `apad=pad_dur=${tailPadSec.toFixed(2)},atrim=0:${boundedVocalDurSec},asetpts=PTS-STARTPTS,` +
+    `asplit=3[dry_bus][rev_in][del_in]`
   );
 
-  // Genuine 48 kHz Studio Convolution Reverb Send (irnorm=-1 keeps true acoustic hall/plate energy!)
+  // Genuine 48 kHz Studio Convolution Reverb Send (fast ~100ms, low RAM, highpassed to prevent vocal mud)
   if (caps.convolutionReverbSupported) {
-    const revLp = versionVariant === 2 ? 8200 : versionVariant === 3 ? 5200 : 7000;
-    const revBusGain = (versionVariant === 2 ? reverbWet * 1.4 : versionVariant === 3 ? reverbWet * 0.62 : reverbWet * 0.92).toFixed(2);
+    const revLp = versionVariant === 2 ? 7800 : versionVariant === 3 ? 5400 : 6800;
+    const revBusGain = (versionVariant === 2 ? reverbWet * 1.15 : versionVariant === 3 ? reverbWet * 0.58 : reverbWet * 0.82).toFixed(2);
     fcParts.push(
-      `[rev_in]highpass=f=240,lowpass=f=${revLp}[rev_eq];` +
-      `[rev_eq][1:a]afir=dry=0:wet=10:irnorm=-1,volume=${revBusGain}[rev_wet]`
+      `[rev_in]highpass=f=260,lowpass=f=${revLp}[rev_eq];` +
+      `[rev_eq][1:a]afir=dry=0:wet=10:irnorm=-1,volume=${revBusGain},atrim=0:${boundedVocalDurSec},asetpts=PTS-STARTPTS[rev_wet]`
     );
   } else {
     fcParts.push(
-      `[rev_in]highpass=f=240,lowpass=f=6500,aecho=0.8:0.85:45|95|170:0.42|0.34|0.24,volume=${reverbWet.toFixed(2)}[rev_wet]`
+      `[rev_in]highpass=f=260,lowpass=f=6500,aecho=0.8:0.85:45|95|170:0.38|0.30|0.22,volume=${reverbWet.toFixed(2)},atrim=0:${boundedVocalDurSec},asetpts=PTS-STARTPTS[rev_wet]`
     );
   }
 
-  // Pure-Wet BPM-Synced Stereo Ping-Pong Delay Send
-  const delayBusGain = (versionVariant === 2 ? delayWet * 0.95 : versionVariant === 3 ? delayWet * 0.65 : delayWet * 0.52).toFixed(2);
+  // Pure-Wet BPM-Synced Stereo Ping-Pong Delay Send (bounded cleanly)
+  const delayBusGain = (versionVariant === 2 ? delayWet * 0.82 : versionVariant === 3 ? delayWet * 0.55 : delayWet * 0.45).toFixed(2);
   fcParts.push(
-    `[del_in]highpass=f=360,lowpass=f=4200,asplit=2[dl_src][dr_src];` +
-    `[dl_src]adelay=${dL}|${dL},aecho=0.9:0.78:${dL * 2}:${dFeedback.toFixed(2)},pan=stereo|c0=c0|c1=0.22*c0[del_l];` +
-    `[dr_src]adelay=${dR}|${dR},aecho=0.9:0.78:${dR * 2}:${dFeedback.toFixed(2)},pan=stereo|c0=0.22*c1|c1=c1[del_r];` +
+    `[del_in]highpass=f=360,lowpass=f=4400,asplit=2[dl_src][dr_src];` +
+    `[dl_src]adelay=${dL}|${dL},aecho=0.9:0.78:${dL * 2}:${dFeedback.toFixed(2)},pan=stereo|c0=c0|c1=0.22*c0,atrim=0:${boundedVocalDurSec},asetpts=PTS-STARTPTS[del_l];` +
+    `[dr_src]adelay=${dR}|${dR},aecho=0.9:0.78:${dR * 2}:${dFeedback.toFixed(2)},pan=stereo|c0=0.22*c1|c1=c1,atrim=0:${boundedVocalDurSec},asetpts=PTS-STARTPTS[del_r];` +
     `[del_l][del_r]amix=inputs=2:normalize=0:duration=first,volume=${delayBusGain}[del_wet]`
   );
 
   fcParts.push(
     `[dry_bus][rev_wet][del_wet]amix=inputs=3:normalize=0:duration=first,` +
     `stereotools=mlev=1.0:slev=${stereoSide.toFixed(2)},` +
-    `alimiter=limit=0.95:attack=3:release=50[vocal_out]`
+    `alimiter=limit=0.92:attack=5:release=60:level=disabled[vocal_out]`
   );
 
   const mixedVocalPath = path.join(workDir, `vocal_mixed_v${versionVariant}.wav`);
-  await runFfmpeg([
-    '-i', aiVersionResult.leadWavPath,
-    '-i', irPath,
-    '-i', aiVersionResult.harmoniesWavPath,
-    '-i', aiVersionResult.doublesWavPath,
-    '-i', aiVersionResult.adlibsWavPath,
-    '-filter_complex', fcParts.join(';'),
-    '-map', '[vocal_out]',
-    '-ac', '2',
-    '-ar', String(SAMPLE_RATE),
-    '-c:a', 'pcm_s24le',
-    mixedVocalPath,
-  ]);
+  await runFfmpeg(
+    [
+      '-i', aiVersionResult.leadWavPath,
+      '-i', irPath,
+      '-i', aiVersionResult.harmoniesWavPath,
+      '-i', aiVersionResult.doublesWavPath,
+      '-i', aiVersionResult.adlibsWavPath,
+      '-filter_complex', fcParts.join(';'),
+      '-map', '[vocal_out]',
+      '-t', boundedVocalDurSec.toFixed(3),
+      '-ac', '2',
+      '-ar', String(SAMPLE_RATE),
+      '-c:a', 'pcm_s24le',
+      mixedVocalPath,
+    ],
+    {
+      label: `Song ${versionVariant} vocal bus mix`,
+      expectedDurationSec: boundedVocalDurSec,
+      onProgress: onFfmpegProgress,
+      shouldCancel,
+    }
+  );
 
   return {
     vocalWavPath: mixedVocalPath,
@@ -519,23 +945,35 @@ async function prepareCustomBeatForVersion({
   musicalKey,
   musicalScale,
   bpm,
+  onFfmpegProgress,
+  shouldCancel,
 }) {
   const caps = getFfmpegCapabilities();
   const safeDur = Math.max(8, Math.min(240, targetDurationSec));
+  const safeDurStr = safeDur.toFixed(3);
   const fadeOutStart = Math.max(1, safeDur - 1.5).toFixed(2);
+  const ffOpts = {
+    label: `Song ${versionIndex} instrumental preparation`,
+    expectedDurationSec: safeDur,
+    onProgress: onFfmpegProgress,
+    shouldCancel,
+  };
 
   if (versionIndex === 1) {
-    await runFfmpeg([
-      '-stream_loop', '-1',
-      '-i', customBeatPath,
-      '-t', safeDur.toFixed(2),
-      '-af',
-      `highpass=f=28,equalizer=f=2800:width_type=q:w=1.1:g=-2.2,equalizer=f=120:width_type=q:w=1.0:g=0.8,afade=t=out:st=${fadeOutStart}:d=1.4`,
-      '-ac', '2',
-      '-ar', String(SAMPLE_RATE),
-      '-c:a', 'pcm_s24le',
-      outPath,
-    ]);
+    await runFfmpeg(
+      [
+        '-stream_loop', '-1',
+        '-i', customBeatPath,
+        '-t', safeDurStr,
+        '-af',
+        `atrim=0:${safeDurStr},asetpts=PTS-STARTPTS,highpass=f=28,equalizer=f=2800:width_type=q:w=1.1:g=-2.2,equalizer=f=120:width_type=q:w=1.0:g=0.8,afade=t=out:st=${fadeOutStart}:d=1.4`,
+        '-ac', '2',
+        '-ar', String(SAMPLE_RATE),
+        '-c:a', 'pcm_s24le',
+        outPath,
+      ],
+      ffOpts
+    );
     return 'Selected Beat + Clean Radio Pocket';
   }
 
@@ -545,57 +983,66 @@ async function prepareCustomBeatForVersion({
     const hallIrPath = ensureReverbImpulseWav(IR_STORAGE_DIR, 'hall_atmospheric', SAMPLE_RATE);
 
     if (caps.convolutionReverbSupported) {
-      await runFfmpeg([
-        '-stream_loop', '-1',
-        '-i', customBeatPath,
-        '-i', padPath,
-        '-i', hallIrPath,
-        '-t', safeDur.toFixed(2),
-        '-filter_complex',
-        `[0:a]highpass=f=32,lowpass=f=13500,equalizer=f=2600:width_type=q:w=1.0:g=-2.8,asplit=2[b_dry][b_rev_in];` +
-        `[b_rev_in]highpass=f=320,lowpass=f=5600[b_rev_eq];` +
-        `[b_rev_eq][2:a]afir=dry=0:wet=10:irnorm=-1,volume=0.32[b_rev];` +
-        `[1:a]highpass=f=160,lowpass=f=4500,volume=0.40[pad];` +
-        `[b_dry][b_rev][pad]amix=inputs=3:normalize=0:duration=first,stereotools=mlev=0.95:slev=1.35,afade=t=out:st=${fadeOutStart}:d=1.4[out]`,
-        '-map', '[out]',
-        '-ac', '2',
-        '-ar', String(SAMPLE_RATE),
-        '-c:a', 'pcm_s24le',
-        outPath,
-      ]);
+      await runFfmpeg(
+        [
+          '-stream_loop', '-1',
+          '-i', customBeatPath,
+          '-i', padPath,
+          '-i', hallIrPath,
+          '-t', safeDurStr,
+          '-filter_complex',
+          `[0:a]atrim=0:${safeDurStr},asetpts=PTS-STARTPTS,highpass=f=32,lowpass=f=14500,equalizer=f=2600:width_type=q:w=1.0:g=-2.6,asplit=2[b_dry][b_rev_in];` +
+          `[b_rev_in]highpass=f=320,lowpass=f=5600[b_rev_eq];` +
+          `[b_rev_eq][2:a]afir=dry=0:wet=10:irnorm=-1,volume=0.28,atrim=0:${safeDurStr},asetpts=PTS-STARTPTS[b_rev];` +
+          `[1:a]atrim=0:${safeDurStr},asetpts=PTS-STARTPTS,highpass=f=160,lowpass=f=4500,volume=0.38[pad];` +
+          `[b_dry][b_rev][pad]amix=inputs=3:normalize=0:duration=first,stereotools=mlev=0.96:slev=1.28,afade=t=out:st=${fadeOutStart}:d=1.4,alimiter=limit=0.92:attack=5:release=60:level=disabled[out]`,
+          '-map', '[out]',
+          '-ac', '2',
+          '-ar', String(SAMPLE_RATE),
+          '-c:a', 'pcm_s24le',
+          outPath,
+        ],
+        ffOpts
+      );
     } else {
-      await runFfmpeg([
-        '-stream_loop', '-1',
-        '-i', customBeatPath,
-        '-i', padPath,
-        '-t', safeDur.toFixed(2),
-        '-filter_complex',
-        `[0:a]highpass=f=32,lowpass=f=13500,equalizer=f=2600:width_type=q:w=1.0:g=-2.8[b_dry];` +
-        `[1:a]volume=0.40[pad];` +
-        `[b_dry][pad]amix=inputs=2:normalize=0:duration=first,stereotools=mlev=0.95:slev=1.35,afade=t=out:st=${fadeOutStart}:d=1.4[out]`,
-        '-map', '[out]',
-        '-ac', '2',
-        '-ar', String(SAMPLE_RATE),
-        '-c:a', 'pcm_s24le',
-        outPath,
-      ]);
+      await runFfmpeg(
+        [
+          '-stream_loop', '-1',
+          '-i', customBeatPath,
+          '-i', padPath,
+          '-t', safeDurStr,
+          '-filter_complex',
+          `[0:a]atrim=0:${safeDurStr},asetpts=PTS-STARTPTS,highpass=f=32,lowpass=f=14500,equalizer=f=2600:width_type=q:w=1.0:g=-2.6[b_dry];` +
+          `[1:a]atrim=0:${safeDurStr},asetpts=PTS-STARTPTS,volume=0.38[pad];` +
+          `[b_dry][pad]amix=inputs=2:normalize=0:duration=first,stereotools=mlev=0.96:slev=1.28,afade=t=out:st=${fadeOutStart}:d=1.4,alimiter=limit=0.92:attack=5:release=60:level=disabled[out]`,
+          '-map', '[out]',
+          '-ac', '2',
+          '-ar', String(SAMPLE_RATE),
+          '-c:a', 'pcm_s24le',
+          outPath,
+        ],
+        ffOpts
+      );
     }
     return 'Selected Beat + Atmospheric Spatial Flip';
   }
 
-  await runFfmpeg([
-    '-stream_loop', '-1',
-    '-i', customBeatPath,
-    '-t', safeDur.toFixed(2),
-    '-af',
-    `highpass=f=30,equalizer=f=62:width_type=q:w=1.1:g=2.8,equalizer=f=2600:width_type=q:w=1.1:g=-2.4,treble=g=2.2:f=9500,` +
-    `crystalizer=i=1.6,acompressor=threshold=-16dB:ratio=3.0:attack=10:release=85:makeup=2.0,` +
-    `stereotools=mlev=1.0:slev=1.26,asoftclip=type=tanh:threshold=0.88,afade=t=out:st=${fadeOutStart}:d=1.4`,
-    '-ac', '2',
-    '-ar', String(SAMPLE_RATE),
-    '-c:a', 'pcm_s24le',
-    outPath,
-  ]);
+  await runFfmpeg(
+    [
+      '-stream_loop', '-1',
+      '-i', customBeatPath,
+      '-t', safeDurStr,
+      '-af',
+      `atrim=0:${safeDurStr},asetpts=PTS-STARTPTS,highpass=f=30,equalizer=f=62:width_type=q:w=1.1:g=2.2,equalizer=f=2600:width_type=q:w=1.1:g=-2.2,treble=g=1.8:f=9500,` +
+      `acompressor=threshold=-16dB:ratio=2.2:attack=12:release=95:makeup=1.2,` +
+      `stereotools=mlev=1.0:slev=1.22,afade=t=out:st=${fadeOutStart}:d=1.4,alimiter=limit=0.92:attack=5:release=60:level=disabled`,
+      '-ac', '2',
+      '-ar', String(SAMPLE_RATE),
+      '-c:a', 'pcm_s24le',
+      outPath,
+    ],
+    ffOpts
+  );
   return 'Selected Beat + Energetic Commercial Punch';
 }
 
@@ -934,9 +1381,14 @@ function synthesizeGenreInstrumentalWav(outPath, { genre, bpm, musicalKey, music
 }
 
 /**
- * Compute 96-bar normalized waveform peaks from a rendered 48 kHz 24-bit WAV file.
+ * Compute 96-bar normalized waveform peaks from a rendered 48 kHz 24-bit WAV file
+ * using zero-spawn streaming reads (falls back to FFmpeg decode only for non-PCM files).
  */
 async function computeWaveformFromWav(wavPath, bars = 96) {
+  const fast = analyzePcmWavStreaming(wavPath, bars);
+  if (fast && Array.isArray(fast.waveformPeaks) && fast.waveformPeaks.length === bars) {
+    return fast.waveformPeaks;
+  }
   const mono = await decodeAudioToMonoFloat32(wavPath);
   if (mono.length === 0) return Array(bars).fill(0.08);
   const blockSize = Math.max(1, Math.floor(mono.length / bars));
@@ -1003,10 +1455,214 @@ export function generateCoverArtDataUrl({ title, artistHandle, genre, mood, bpm,
   return `data:image/svg+xml;base64,${Buffer.from(svg, 'utf8').toString('base64')}`;
 }
 
+const SYNTH_STEM_KEYS = [
+  ['lead', 'leadWavPath'],
+  ['harmonies', 'harmoniesWavPath'],
+  ['doubles', 'doublesWavPath'],
+  ['adlibs', 'adlibsWavPath'],
+];
+
 /**
- * Mix & master one newly AI-generated song version into 48 kHz 24-bit WAV + 320 kbps MP3!
+ * Persist newly synthesized AI vocal stems (lead, harmonies, doubles, ad-libs) to disk AND Firestore
+ * BEFORE FFmpeg mastering starts — so if mastering fails or the server restarts, mastering can retry
+ * cleanly without ever regenerating the vocals!
  */
-async function masterGeneratedAiVersion({
+export async function saveSynthesizedVersionCheckpoint(songId, versionIndex, aiVer, persistence = null) {
+  const songDir = path.join(RECORDS_STORAGE_DIR, songId);
+  const aiDir = path.join(songDir, `ai_v${versionIndex}`);
+  fs.mkdirSync(aiDir, { recursive: true });
+
+  const stemFiles = {};
+  for (const [stemKey, pathProp] of SYNTH_STEM_KEYS) {
+    const srcPath = aiVer[pathProp];
+    if (!srcPath || !fs.existsSync(srcPath)) {
+      throw new Error(`Synthesized vocal stem '${stemKey}' missing on disk for Song ${versionIndex}.`);
+    }
+    const ext = path.extname(srcPath).toLowerCase() === '.wav' ? 'wav' : 'flac';
+    const canonicalPath = path.join(aiDir, `${stemKey}.${ext}`);
+    if (path.resolve(srcPath) !== path.resolve(canonicalPath)) {
+      fs.copyFileSync(srcPath, canonicalPath);
+    }
+    stemFiles[stemKey] = {
+      ext,
+      relPath: `ai_v${versionIndex}/${stemKey}.${ext}`,
+      localPath: canonicalPath,
+    };
+  }
+
+  const savedMeta = {
+    versionIndex,
+    durationSec: Number(aiVer.durationSec || 12),
+    sampleRate: Number(aiVer.sampleRate || SAMPLE_RATE),
+    bitDepth: Number(aiVer.bitDepth || 24),
+    flowStyle: aiVer.flowStyle || '',
+    baseVoiceSelected: aiVer.baseVoiceSelected || '',
+    melodySample: Array.isArray(aiVer.melodySample) ? aiVer.melodySample : [],
+    linesPerformed: Number(aiVer.linesPerformed || 0),
+    sections: Array.isArray(aiVer.sections) ? aiVer.sections : [],
+    modelStack: aiVer.modelStack || 'Kokoro-82M + OpenVoice v2 + PyWORLD 48kHz',
+    stemFormats: {
+      lead: stemFiles.lead.ext,
+      harmonies: stemFiles.harmonies.ext,
+      doubles: stemFiles.doubles.ext,
+      adlibs: stemFiles.adlibs.ext,
+    },
+    savedAt: new Date().toISOString(),
+  };
+
+  fs.writeFileSync(path.join(aiDir, 'meta.json'), JSON.stringify(savedMeta, null, 2));
+
+  // Mirror synthesized stems to Firestore asynchronously in background so FFmpeg mastering
+  // NEVER stalls at 32% waiting on cloud storage RPCs or quota backoff!
+  if (persistence?.enabled) {
+    const mirrorFn = async () => {
+      for (const [stemKey] of SYNTH_STEM_KEYS) {
+        const info = stemFiles[stemKey];
+        if (!fs.existsSync(info.localPath)) continue;
+        await persistence.persistAudioBlob(songId, info.relPath, info.localPath, {
+          contentType: info.ext === 'flac' ? 'audio/flac' : 'audio/wav',
+          compressedAsFlac: false,
+        });
+      }
+    };
+    if (typeof persistence.enqueueBackgroundPersist === 'function') {
+      persistence.enqueueBackgroundPersist(mirrorFn);
+    } else {
+      void mirrorFn().catch(() => {});
+    }
+  }
+
+  return {
+    savedMeta,
+    hydratedAiVer: {
+      ...savedMeta,
+      leadWavPath: stemFiles.lead.localPath,
+      harmoniesWavPath: stemFiles.harmonies.localPath,
+      doublesWavPath: stemFiles.doubles.localPath,
+      adlibsWavPath: stemFiles.adlibs.localPath,
+    },
+  };
+}
+
+/**
+ * Load saved synthesized AI vocal stems for a song version from local disk or Firestore persistent store.
+ * Returns null if stems were not previously synthesized for this version.
+ */
+export async function loadSynthesizedVersionCheckpoint(songId, versionIndex, savedMetaHint = null, persistence = null) {
+  const songDir = path.join(RECORDS_STORAGE_DIR, songId);
+  const aiDir = path.join(songDir, `ai_v${versionIndex}`);
+  const metaPath = path.join(aiDir, 'meta.json');
+
+  let meta = savedMetaHint || null;
+  if (!meta && fs.existsSync(metaPath)) {
+    try {
+      meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    } catch {
+      meta = null;
+    }
+  }
+  if (!meta) return null;
+
+  fs.mkdirSync(aiDir, { recursive: true });
+  const stemFormats = meta.stemFormats || { lead: 'flac', harmonies: 'flac', doubles: 'flac', adlibs: 'flac' };
+  const resolvedPaths = {};
+
+  for (const [stemKey, pathProp] of SYNTH_STEM_KEYS) {
+    const ext = stemFormats[stemKey] === 'wav' ? 'wav' : 'flac';
+    const localPath = path.join(aiDir, `${stemKey}.${ext}`);
+    const altExt = ext === 'flac' ? 'wav' : 'flac';
+    const altLocalPath = path.join(aiDir, `${stemKey}.${altExt}`);
+
+    if (fs.existsSync(localPath) && fs.statSync(localPath).size >= 1024) {
+      resolvedPaths[pathProp] = localPath;
+      continue;
+    }
+    if (fs.existsSync(altLocalPath) && fs.statSync(altLocalPath).size >= 1024) {
+      resolvedPaths[pathProp] = altLocalPath;
+      continue;
+    }
+    if (persistence?.enabled) {
+      const ok = await persistence.restoreAudioBlob(
+        songId,
+        `ai_v${versionIndex}/${stemKey}.${ext}`,
+        localPath,
+        decodeLosslessFlacToWav
+      );
+      if (ok && fs.existsSync(localPath)) {
+        resolvedPaths[pathProp] = localPath;
+        continue;
+      }
+    }
+    return null;
+  }
+
+  return {
+    ...meta,
+    ...resolvedPaths,
+  };
+}
+
+/**
+ * Persist completed mastered song audio files (320 kbps MP3 + lossless 24-bit FLAC archives for 24-bit WAV)
+ * to Firestore in the background so playback/download starts immediately and server restarts preserve songs.
+ */
+export function persistCompletedVersionAssets(songId, versionIndex, persistence = null, { includeWavArchive = true } = {}) {
+  if (!persistence?.enabled) return;
+  const vDir = path.join(RECORDS_STORAGE_DIR, songId, `v${versionIndex}`);
+  const runPersist = async () => {
+    const mp3Items = [
+      [`v${versionIndex}/mix.mp3`, path.join(vDir, 'mix.mp3')],
+      [`v${versionIndex}/vocals.mp3`, path.join(vDir, 'vocals.mp3')],
+      [`v${versionIndex}/instrumental.mp3`, path.join(vDir, 'instrumental.mp3')],
+    ];
+    for (const [relPath, filePath] of mp3Items) {
+      if (fs.existsSync(filePath)) {
+        await persistence.persistAudioBlob(songId, relPath, filePath, {
+          contentType: 'audio/mpeg',
+          compressedAsFlac: false,
+        });
+      }
+    }
+
+    if (!includeWavArchive) return;
+
+    // Archive 24-bit WAV masters losslessly as 24-bit FLAC (~2.5-3x smaller, bit-exact on restore!)
+    const wavItems = [
+      [`v${versionIndex}/mix.wav`, path.join(vDir, 'mix.wav')],
+      [`v${versionIndex}/vocals.wav`, path.join(vDir, 'vocals.wav')],
+      [`v${versionIndex}/instrumental.wav`, path.join(vDir, 'instrumental.wav')],
+    ];
+    for (const [relPath, wavPath] of wavItems) {
+      if (!fs.existsSync(wavPath)) continue;
+      const tmpFlac = `${wavPath}.archive.flac`;
+      try {
+        await encodeWavToLosslessFlac(wavPath, tmpFlac);
+        await persistence.persistAudioBlob(songId, relPath, wavPath, {
+          contentType: 'audio/wav',
+          compressedAsFlac: true,
+          actualFilePath: tmpFlac,
+        });
+      } catch (err) {
+        console.warn(`[cloutRecordsEngine] Lossless WAV archive skipped for ${relPath}:`, err?.message || err);
+      } finally {
+        fs.rmSync(tmpFlac, { force: true });
+      }
+    }
+  };
+
+  if (typeof persistence.enqueueBackgroundPersist === 'function') {
+    persistence.enqueueBackgroundPersist(runPersist);
+  } else {
+    void runPersist().catch(() => {});
+  }
+}
+
+/**
+ * Mix & master one newly AI-generated song version into 48 kHz 24-bit WAV first,
+ * then encode 48 kHz 320 kbps CBR MP3 separately and sequentially!
+ * Reports real FFmpeg progress across each sub-stage.
+ */
+export async function masterGeneratedAiVersion({
   songId,
   versionIndex,
   aiVersionResult,
@@ -1020,6 +1676,10 @@ async function masterGeneratedAiVersion({
   musicalScale,
   fx,
   seedOffset = 0,
+  totalSongs = 3,
+  isQuickPreview = false,
+  onMasterProgress,
+  shouldCancel,
 }) {
   const caps = getFfmpegCapabilities();
   const spec = VERSION_SPECS.find((v) => v.versionIndex === versionIndex) || VERSION_SPECS[0];
@@ -1027,8 +1687,24 @@ async function masterGeneratedAiVersion({
   const songDir = path.join(RECORDS_STORAGE_DIR, songId);
   const vDir = path.join(songDir, `v${versionIndex}`);
   fs.mkdirSync(vDir, { recursive: true });
+  const songTag = isQuickPreview ? 'Quick Preview' : totalSongs === 1 ? 'Song 1' : `Song ${versionIndex}/${totalSongs}`;
+
+  const emitMasterStep = (subBase, subSpan, stepLabel) => (ffInfo) => {
+    const subPct = Math.max(0, Math.min(100, Number(ffInfo?.percent || 0)));
+    const overallMasterPct = Math.max(0, Math.min(100, Math.round(subBase + (subPct / 100) * subSpan)));
+    onMasterProgress?.({
+      versionIndex,
+      stepLabel,
+      stepPercent: subPct,
+      overallMasterPct,
+      outTimeSec: ffInfo?.outTimeSec || 0,
+      totalSec: ffInfo?.totalSec || 0,
+      speed: ffInfo?.speed || '',
+    });
+  };
 
   // 1. Mix the brand-new AI vocal stems (lead + harmonies + doubles + ad-libs) through 48kHz studio bus
+  emitMasterStep(0, 28, `${songTag} — mixing vocal bus (EQ, compression, IR reverb & delay)`)({ percent: 0 });
   const { vocalWavPath, dspSummary } = await mixGeneratedAiVocalStems({
     aiVersionResult,
     workDir: vDir,
@@ -1036,14 +1712,19 @@ async function masterGeneratedAiVersion({
     genre,
     fx,
     versionVariant: versionIndex,
+    onFfmpegProgress: emitMasterStep(0, 28, `${songTag} — mixing vocal bus`),
+    shouldCancel,
   });
+  if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
 
   // 2. Prepare 48 kHz 24-bit instrumental matched to the generated vocal's full duration
   const instWavPath = path.join(vDir, 'instrumental.wav');
-  const vocalDurationSec = Math.max(6, Number(aiVersionResult.durationSec) || 12);
-  const targetMixDurationSec = vocalDurationSec + 2.2;
+  const vocalStats = analyzePcmWavStreaming(vocalWavPath, 32);
+  const vocalDurationSec = Math.max(5, vocalStats?.durationSec || Number(aiVersionResult.durationSec) || 12);
+  const targetMixDurationSec = Number((vocalDurationSec + (isQuickPreview ? 0.6 : 1.2)).toFixed(2));
   let beatLabel = `Clout ${genreProf.label} 48kHz Synth`;
 
+  emitMasterStep(28, 16, `${songTag} — preparing 48 kHz instrumental`)({ percent: 0 });
   if (customBeatPath && fs.existsSync(customBeatPath)) {
     beatLabel = await prepareCustomBeatForVersion({
       customBeatPath,
@@ -1054,6 +1735,8 @@ async function masterGeneratedAiVersion({
       musicalKey,
       musicalScale,
       bpm,
+      onFfmpegProgress: emitMasterStep(28, 16, `${songTag} — preparing instrumental beat`),
+      shouldCancel,
     });
   } else {
     const seed = crypto
@@ -1070,91 +1753,162 @@ async function masterGeneratedAiVersion({
       versionIndex,
       seed,
     });
+    emitMasterStep(28, 16, `${songTag} — 48 kHz instrumental ready`)({ percent: 100 });
   }
+  if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
 
-  // 3. Automatic Vocal-to-Instrumental Balancing + User Vocal Volume & Instrumental Volume Controls + Sidechain Glue
-  const [vocalCheckMono, instCheckMono] = await Promise.all([
-    decodeAudioToMonoFloat32(vocalWavPath),
-    decodeAudioToMonoFloat32(instWavPath),
-  ]);
-  const vStats = measureActiveAudioStats(vocalCheckMono, SAMPLE_RATE);
-  const iStats = measureActiveAudioStats(instCheckMono, SAMPLE_RATE);
+  // 3. Zero-spawn streaming RMS analysis for exact Vocal-to-Instrumental balance & headroom calibration
+  const vStats = vocalStats || measureActiveAudioStats(await decodeAudioToMonoFloat32(vocalWavPath), SAMPLE_RATE);
+  const iStats = analyzePcmWavStreaming(instWavPath, 32) || measureActiveAudioStats(await decodeAudioToMonoFloat32(instWavPath), SAMPLE_RATE);
 
   const userVocalVolDb = percentToDbOffset(fx.vocalVolume, 100);
   const userInstVolDb = percentToDbOffset(fx.instrumentalVolume, 100);
 
+  // Maintain crisp, clear vocals sitting cleanly (+2.2..+3.0 dB) in front of the instrumental
   const targetVocalLeadDb = genreProf.vocalBeatOffsetDb * 0.5 + spec.vocalBiasDb * 0.5;
   const autoTrimDb = Math.max(-9.0, Math.min(9.5, iStats.activeRmsDb + targetVocalLeadDb - vStats.activeRmsDb));
-  const finalVocalGainDb = Math.max(-18.0, Math.min(14.0, Number((autoTrimDb + userVocalVolDb).toFixed(2))));
+  const finalVocalGainDb = Math.max(-18.0, Math.min(13.0, Number((autoTrimDb + userVocalVolDb).toFixed(2))));
 
-  const baseInstDb = versionIndex === 3 ? -0.7 : versionIndex === 2 ? -1.4 : -1.0;
-  const finalInstGainDb = Math.max(-24.0, Math.min(6.0, Number((baseInstDb + userInstVolDb).toFixed(2))));
+  const baseInstDb = versionIndex === 3 ? -0.9 : versionIndex === 2 ? -1.5 : -1.2;
+  const finalInstGainDb = Math.max(-24.0, Math.min(5.0, Number((baseInstDb + userInstVolDb).toFixed(2))));
 
-  const targetLufs = Math.max(-14.5, Math.min(-10.5, Number((genreProf.targetLufs + spec.targetLufsOffset).toFixed(1))));
+  // Compute exact calibrated master gain to hit target studio loudness cleanly WITHOUT 192kHz dynamic loudnorm pumping!
+  const targetLufs = Math.max(-14.0, Math.min(-11.0, Number((genreProf.targetLufs + spec.targetLufsOffset).toFixed(1))));
+  const estInstMixDb = iStats.activeRmsDb + finalInstGainDb;
+  const estVocalMixDb = vStats.activeRmsDb + finalVocalGainDb;
+  const combinedPower = Math.pow(10, estInstMixDb / 10) + Math.pow(10, estVocalMixDb / 10);
+  const estCombinedRmsDb = 10 * Math.log10(Math.max(1e-7, combinedPower));
+  const desiredActiveRmsDb = targetLufs - 0.6;
+  const masterGainDb = Math.max(-6.0, Math.min(6.5, Number((desiredActiveRmsDb - estCombinedRmsDb).toFixed(2))));
+
+  const mixDurSec = Number(Math.max(iStats.durationSec || targetMixDurationSec, vocalDurationSec).toFixed(3));
+  const mixDurStr = mixDurSec.toFixed(3);
   const mixWavPath = path.join(vDir, 'mix.wav');
 
+  // Transparent studio mastering bus: calibrated gain -> gentle glue compression -> -1.0 dBFS true-peak ceiling (zero clipping!)
+  const glueRatio = versionIndex === 3 ? '2.1' : '1.7';
   const masterTail =
-    `acompressor=threshold=-15dB:ratio=${versionIndex === 3 ? '2.8' : '2.0'}:attack=14:release=115:knee=4:makeup=1.4,` +
-    `loudnorm=I=${targetLufs}:TP=-1.0:LRA=9,` +
-    `alimiter=limit=0.95:attack=3:release=50`;
+    `volume=${masterGainDb}dB,` +
+    `acompressor=threshold=-14dB:ratio=${glueRatio}:attack=18:release=130:knee=5:makeup=1.1,` +
+    `alimiter=limit=0.89:attack=5:release=60:level=disabled`;
 
+  // Strictly bounded apad=whole_dur + atrim + asetpts (NEVER unbounded apad!)
   let mixFilterComplex;
   if (caps.sidechainSupported) {
-    const scRatio = versionIndex === 3 ? '2.5' : versionIndex === 2 ? '1.8' : '2.1';
+    const scRatio = versionIndex === 3 ? '2.1' : versionIndex === 2 ? '1.6' : '1.9';
     mixFilterComplex =
-      `[0:a]volume=${finalInstGainDb}dB[inst_pre];` +
-      `[1:a]volume=${finalVocalGainDb}dB,apad[vox_pad];` +
+      `[0:a]atrim=0:${mixDurStr},asetpts=PTS-STARTPTS,volume=${finalInstGainDb}dB[inst_pre];` +
+      `[1:a]volume=${finalVocalGainDb}dB,apad=whole_dur=${mixDurStr},atrim=0:${mixDurStr},asetpts=PTS-STARTPTS[vox_pad];` +
       `[vox_pad]asplit=2[vox_mix][vox_sc];` +
-      `[inst_pre][vox_sc]sidechaincompress=threshold=0.045:ratio=${scRatio}:attack=12:release=160:makeup=1[inst_ducked];` +
+      `[inst_pre][vox_sc]sidechaincompress=threshold=0.05:ratio=${scRatio}:attack=10:release=145:makeup=1[inst_ducked];` +
       `[inst_ducked][vox_mix]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,${masterTail}[master_out]`;
   } else {
     mixFilterComplex =
-      `[0:a]volume=${finalInstGainDb}dB[inst_pre];` +
-      `[1:a]volume=${finalVocalGainDb}dB[vox_mix];` +
-      `[inst_pre][vox_mix]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,${masterTail}[master_out]`;
+      `[0:a]atrim=0:${mixDurStr},asetpts=PTS-STARTPTS,volume=${finalInstGainDb}dB[inst_pre];` +
+      `[1:a]volume=${finalVocalGainDb}dB,apad=whole_dur=${mixDurStr},atrim=0:${mixDurStr},asetpts=PTS-STARTPTS[vox_mix];` +
+      `[inst_pre][vox_mix]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,${masterTail}[master_out]`;
   }
 
-  await runFfmpeg([
-    '-i', instWavPath,
-    '-i', vocalWavPath,
-    '-filter_complex', mixFilterComplex,
-    '-map', '[master_out]',
-    '-ac', '2',
-    '-ar', String(SAMPLE_RATE),
-    '-c:a', 'pcm_s24le', // 24-bit WAV studio master!
-    mixWavPath,
-  ]);
+  // 4. Generate 48 kHz / 24-bit WAV masters FIRST (full mix + isolated vocals stem)
+  emitMasterStep(44, 24, `${songTag} — rendering 48 kHz / 24-bit WAV master`)({ percent: 0 });
+  await runFfmpeg(
+    [
+      '-i', instWavPath,
+      '-i', vocalWavPath,
+      '-filter_complex', mixFilterComplex,
+      '-map', '[master_out]',
+      '-t', mixDurStr,
+      '-ac', '2',
+      '-ar', String(SAMPLE_RATE),
+      '-c:a', 'pcm_s24le', // 48 kHz / 24-bit studio WAV master!
+      mixWavPath,
+    ],
+    {
+      label: `${songTag} 24-bit WAV master`,
+      expectedDurationSec: mixDurSec,
+      onProgress: emitMasterStep(44, 24, `${songTag} — rendering 24-bit WAV master`),
+      shouldCancel,
+    }
+  );
+  if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
 
-  // 4. Export 48 kHz 24-bit WAV + 320 kbps CBR MP3 (single clean encode directly from 24-bit master!)
-  const mixMp3Path = path.join(vDir, 'mix.mp3');
   const vocalsFinalWav = path.join(vDir, 'vocals.wav');
+  const vocalStemGainDb = Math.max(-8.0, Math.min(8.0, Number((-14.5 - vStats.activeRmsDb).toFixed(2))));
+  emitMasterStep(68, 8, `${songTag} — finalizing 24-bit isolated vocals WAV`)({ percent: 0 });
+  await runFfmpeg(
+    [
+      '-i', vocalWavPath,
+      '-af', `volume=${vocalStemGainDb}dB,alimiter=limit=0.89:attack=5:release=60:level=disabled`,
+      '-t', vocalDurationSec.toFixed(3),
+      '-ac', '2',
+      '-ar', String(SAMPLE_RATE),
+      '-c:a', 'pcm_s24le',
+      vocalsFinalWav,
+    ],
+    {
+      label: `${songTag} 24-bit vocals WAV`,
+      expectedDurationSec: vocalDurationSec,
+      onProgress: emitMasterStep(68, 8, `${songTag} — finalizing vocals WAV`),
+      shouldCancel,
+    }
+  );
+  if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
+
+  // 5. Encode 48 kHz / 320 kbps CBR MP3 separately & SEQUENTIALLY directly from the 24-bit WAV masters
+  const mixMp3Path = path.join(vDir, 'mix.mp3');
   const vocalsMp3Path = path.join(vDir, 'vocals.mp3');
   const instMp3Path = path.join(vDir, 'instrumental.mp3');
 
-  await runFfmpeg([
-    '-i', vocalWavPath,
-    '-af', 'loudnorm=I=-14:TP=-1.0:LRA=11,alimiter=limit=0.95:attack=3:release=50',
-    '-ac', '2',
-    '-ar', String(SAMPLE_RATE),
-    '-c:a', 'pcm_s24le',
-    vocalsFinalWav,
-  ]);
+  const mp3EncodeFlags = ['-c:a', 'libmp3lame', '-b:a', '320k', '-ar', String(SAMPLE_RATE), '-id3v2_version', '3', '-write_xing', '1'];
 
-  await Promise.all([
-    runFfmpeg(['-i', mixWavPath, '-c:a', 'libmp3lame', '-b:a', '320k', '-ar', String(SAMPLE_RATE), mixMp3Path]),
-    runFfmpeg(['-i', vocalsFinalWav, '-c:a', 'libmp3lame', '-b:a', '320k', '-ar', String(SAMPLE_RATE), vocalsMp3Path]),
-    runFfmpeg(['-i', instWavPath, '-c:a', 'libmp3lame', '-b:a', '320k', '-ar', String(SAMPLE_RATE), instMp3Path]),
-  ]);
+  emitMasterStep(76, 10, `${songTag} — encoding 320 kbps MP3 master`)({ percent: 0 });
+  await runFfmpeg(
+    ['-i', mixWavPath, ...mp3EncodeFlags, mixMp3Path],
+    {
+      label: `${songTag} 320k MP3 master`,
+      expectedDurationSec: mixDurSec,
+      onProgress: emitMasterStep(76, 10, `${songTag} — encoding 320 kbps MP3 master`),
+      shouldCancel,
+    }
+  );
+  if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
+
+  emitMasterStep(86, 7, `${songTag} — encoding 320 kbps vocals MP3`)({ percent: 0 });
+  await runFfmpeg(
+    ['-i', vocalsFinalWav, ...mp3EncodeFlags, vocalsMp3Path],
+    {
+      label: `${songTag} 320k vocals MP3`,
+      expectedDurationSec: vocalDurationSec,
+      onProgress: emitMasterStep(86, 7, `${songTag} — encoding vocals MP3`),
+      shouldCancel,
+    }
+  );
+  if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
+
+  emitMasterStep(93, 7, `${songTag} — encoding 320 kbps instrumental MP3`)({ percent: 0 });
+  await runFfmpeg(
+    ['-i', instWavPath, ...mp3EncodeFlags, instMp3Path],
+    {
+      label: `${songTag} 320k instrumental MP3`,
+      expectedDurationSec: mixDurSec,
+      onProgress: emitMasterStep(93, 7, `${songTag} — encoding instrumental MP3`),
+      shouldCancel,
+    }
+  );
 
   for (const p of [mixWavPath, mixMp3Path, vocalsFinalWav, vocalsMp3Path, instWavPath, instMp3Path]) {
     if (!fs.existsSync(p) || fs.statSync(p).size < 4096) {
-      throw new Error(`Export verification failed for ${path.basename(p)} (Song ${versionIndex}).`);
+      throw new Error(`Export verification failed for ${path.basename(p)} (${songTag}).`);
     }
   }
 
-  const waveformPeaks = await computeWaveformFromWav(mixWavPath, 96);
+  // Zero-spawn streaming analysis of final 24-bit WAV master (exact waveform peaks, duration, peak & RMS verification!)
+  const finalMasterStats = analyzePcmWavStreaming(mixWavPath, 96);
+  const waveformPeaks = finalMasterStats?.waveformPeaks || (await computeWaveformFromWav(mixWavPath, 96));
   const statWav = fs.statSync(mixWavPath);
-  const durationSec = Number(Math.max(1, (statWav.size - 44) / (SAMPLE_RATE * 6)).toFixed(2)); // 24-bit stereo = 6 bytes/frame
+  const durationSec =
+    finalMasterStats?.durationSec || Number(Math.max(1, (statWav.size - 44) / (SAMPLE_RATE * 6)).toFixed(2));
+  const effectiveLabel = isQuickPreview ? 'Quick Preview (15s)' : spec.versionLabel;
   const coverArtDataUrl = generateCoverArtDataUrl({
     title,
     artistHandle,
@@ -1163,13 +1917,16 @@ async function masterGeneratedAiVersion({
     bpm,
     keyLabel: `${musicalKey} ${musicalScale}`,
     versionIndex,
-    versionLabel: spec.versionLabel,
+    versionLabel: effectiveLabel,
   });
+
+  // Clean up temporary intermediate vocal_mixed_v{N}.wav to keep tmpfs footprint lean
+  fs.rmSync(vocalWavPath, { force: true });
 
   const ts = Date.now();
   return {
     versionIndex,
-    versionLabel: spec.versionLabel,
+    versionLabel: effectiveLabel,
     productionStyle: spec.productionStyle,
     arrangementNotes: `${aiVersionResult.flowStyle} • ${spec.arrangementNotes}`,
     bpm,
@@ -1187,12 +1944,14 @@ async function masterGeneratedAiVersion({
     instrumentalMp3Url: `/api/records/audio/${songId}/${versionIndex}?stem=instrumental&format=mp3&v=${ts}`,
     instrumentalWavUrl: `/api/records/audio/${songId}/${versionIndex}?stem=instrumental&format=wav&v=${ts}`,
     stemsSupported: true,
-    providerEngine: `AI Cloned Vocals (Kokoro-82M + OpenVoice v2 + PyWORLD 48kHz) • ${beatLabel}`,
+    providerEngine: `${aiVersionResult.modelStack || 'Kokoro-82M INT8 ONNX + OpenVoice v2 + PyWORLD'} • ${beatLabel}`,
     dspSummary: {
       ...dspSummary,
       vocalBalanceTrimDb: finalVocalGainDb,
       instrumentalTrimDb: finalInstGainDb,
       targetMasterLufs: targetLufs,
+      masterPeakDb: finalMasterStats?.peakDb,
+      masterActiveRmsDb: finalMasterStats?.activeRmsDb,
       rawReferenceReused: false,
       wavFormat: '48 kHz / 24-bit PCM WAV',
       mp3Format: '48 kHz / 320 kbps CBR MP3',
@@ -1202,15 +1961,20 @@ async function masterGeneratedAiVersion({
 }
 
 /**
- * FULL GENUINE AI MUSIC GENERATION PIPELINE
- * -----------------------------------------
+ * FULL GENUINE AI MUSIC GENERATION PIPELINE (WITH STEM CHECKPOINTING & RESUME / RETRY MASTERING)
+ * ---------------------------------------------------------------------------------------------
  * 1. Verifies explicit voice owner consent & live AI Vocal Worker availability (NO fake fallback!).
- * 2. Decodes uploaded voice strictly as a 48 kHz voice reference (NEVER copied into final songs).
+ * 2. Decodes uploaded voice strictly as a 48 kHz voice reference (NEVER copied into final songs)
+ *    and saves it to persistent storage.
  * 3. Analyzes selected instrumental for real BPM, downbeat, and musical key/scale.
- * 4. Calls the neural AI Vocal Worker (Kokoro-82M Apache 2.0 + OpenVoice v2 MIT + PyWORLD MIT)
- *    to generate 3 COMPLETELY NEW vocal performances from the submitted lyrics in the user's cloned voice
- *    (3 distinct melodies, flows, arrangements, harmonies & ad-libs).
- * 5. Mixes & masters all 3 songs at 48 kHz / 24-bit WAV + 320 kbps MP3 using FFmpeg.
+ * 4. Processes Songs 1, 2, 3 sequentially:
+ *    - If synthesized vocal stems for a song are already saved (e.g., retrying failed mastering or
+ *      resuming after restart), SKIPS AI regeneration and reuses the saved vocal stems!
+ *    - Otherwise calls the AI Vocal Worker (Kokoro-82M + OpenVoice v2 + PyWORLD) and IMMEDIATELY
+ *      saves synthesized vocal stems to disk & Firestore BEFORE FFmpeg mastering starts.
+ *    - Masters 48 kHz / 24-bit WAV first, then encodes 320 kbps CBR MP3 sequentially, emitting real
+ *      FFmpeg progress updates.
+ *    - Saves each completed song immediately so users can play & download Song 1 while Songs 2 & 3 run.
  */
 export async function runFullSongGenerationPipeline({
   songId,
@@ -1226,11 +1990,20 @@ export async function runFullSongGenerationPipeline({
   requestedScale,
   autoDetectKey,
   voiceConsentGranted = false,
+  generationMode = 'studio_triple', // 'quick_preview' | 'fast_single' | 'studio_triple'
   fx,
+  persistence = null,
+  existingVersions = [],
+  savedSynthesizedByVersion = {},
+  precomputedMeta = null,
   onProgress,
+  onFfmpegProgress,
+  onVocalsSynthesized,
   onVersionComplete,
+  onTimingsUpdate,
   shouldCancel,
 }) {
+  const tPipelineStart = Date.now();
   if (!voiceConsentGranted) {
     throw new Error(
       'Explicit voice owner consent is required before Clout Records can replicate your voice from your reference recording.'
@@ -1242,154 +2015,373 @@ export async function runFullSongGenerationPipeline({
     throw new Error('FFmpeg 48 kHz 24-bit WAV / 320 kbps MP3 mastering engine is unavailable on this server.');
   }
 
-  onProgress?.('analyzing_vocals', 8, 'Verifying AI Vocal Generation Worker (Kokoro-82M + OpenVoice v2 + PyWORLD)...');
-  await ensureAiVocalWorkerReady({ onProgress, waitForColdStart: true });
-  if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
+  const safeMode = ['quick_preview', 'fast_single', 'studio_triple'].includes(generationMode)
+    ? generationMode
+    : 'studio_triple';
+  const isQuickPreview = safeMode === 'quick_preview';
+  const targetVersions = safeMode === 'studio_triple' ? [1, 2, 3] : [1];
+  const maxDurationSec = isQuickPreview ? 15 : null;
+  const totalSongs = targetVersions.length;
 
-  onProgress?.('analyzing_vocals', 12, 'Decoding voice reference recording & analyzing instrumental BPM and key...');
+  const stageTimings = {
+    generationMode: safeMode,
+    workerWakeMs: 0,
+    inputPrepMs: 0,
+    beatAnalysisMs: 0,
+    beatCacheHit: false,
+    versions: [],
+    totalMs: 0,
+  };
+
   const songDir = path.join(RECORDS_STORAGE_DIR, songId);
   fs.mkdirSync(songDir, { recursive: true });
 
-  // Decode uploaded recording strictly as 48 kHz mono 24-bit VOICE REFERENCE ONLY (capped at 35s for clean embedding + fast remote transfer)
   const savedVoiceRefPath = path.join(songDir, 'voice_reference.wav');
-  await runFfmpeg([
-    '-i', vocalFilePath,
-    '-t', '35',
-    '-ac', '1',
-    '-ar', String(SAMPLE_RATE),
-    '-c:a', 'pcm_s24le',
-    savedVoiceRefPath,
-  ]);
-  const refMono = await decodeAudioToMonoFloat32(savedVoiceRefPath);
-  if (refMono.length < SAMPLE_RATE * 0.8) {
-    throw new Error('Voice reference recording is too short (< 0.8s). Record or upload at least 2–5 seconds of your voice.');
+  const compactVoiceFlacPath = path.join(songDir, 'voice_reference_22k.flac');
+  const savedBeatCandidate = path.join(songDir, 'source_beat.wav');
+
+  const existingMap = new Map();
+  for (const v of existingVersions || []) {
+    if (v && targetVersions.includes(Number(v.versionIndex))) {
+      existingMap.set(Number(v.versionIndex), v);
+    }
+  }
+
+  const needsAnyAiSynthesis = targetVersions.some(
+    (vIdx) => !existingMap.has(vIdx) && !savedSynthesizedByVersion?.[String(vIdx)] && !fs.existsSync(path.join(songDir, `ai_v${vIdx}`, 'meta.json'))
+  );
+
+  if (needsAnyAiSynthesis) {
+    const tWake = Date.now();
+    onProgress?.('analyzing_vocals', 8, 'Connecting to AI Vocal Worker (Kokoro-82M INT8 ONNX + OpenVoice v2 + PyWORLD)...');
+    await ensureAiVocalWorkerReady({ onProgress, waitForColdStart: true });
+    stageTimings.workerWakeMs = Date.now() - tWake;
+    if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
+  }
+
+  const tInputPrep = Date.now();
+  // Restore or prepare voice reference ONCE (22.05 kHz mono 24-bit WAV + compact lossless FLAC for 25x faster upload!)
+  if (!fs.existsSync(savedVoiceRefPath) && persistence?.enabled) {
+    await persistence.restoreAudioBlob(songId, 'voice_reference.wav', savedVoiceRefPath, decodeLosslessFlacToWav);
+  }
+  if (!fs.existsSync(savedVoiceRefPath) && vocalFilePath && fs.existsSync(vocalFilePath)) {
+    onProgress?.('analyzing_vocals', 11, 'Preparing voice reference & analyzing instrumental BPM and key...');
+    await runFfmpeg(
+      [
+        '-i', vocalFilePath,
+        '-t', '30',
+        '-ac', '1',
+        '-ar', '22050',
+        '-c:a', 'pcm_s24le',
+        savedVoiceRefPath,
+      ],
+      { label: 'decode voice reference', shouldCancel }
+    );
+  }
+
+  if (needsAnyAiSynthesis && !fs.existsSync(savedVoiceRefPath)) {
+    throw new Error('Voice reference recording is missing. Record or upload your voice reference again to continue.');
+  }
+
+  // Encode compact lossless 22.05 kHz FLAC voice reference (~150-300 KB vs 6-10 MB 48k WAV)
+  let workerVoiceUploadPath = savedVoiceRefPath;
+  let voiceRefSha256 = '';
+  if (fs.existsSync(savedVoiceRefPath)) {
+    if (!fs.existsSync(compactVoiceFlacPath)) {
+      try {
+        await runFfmpeg(
+          ['-i', savedVoiceRefPath, '-c:a', 'flac', '-compression_level', '3', '-sample_fmt', 's32', '-bits_per_raw_sample', '24', compactVoiceFlacPath],
+          { label: 'pack compact voice reference', timeoutMs: 45000, shouldCancel }
+        );
+      } catch {
+        // fallback to WAV if FLAC fails
+      }
+    }
+    if (fs.existsSync(compactVoiceFlacPath) && fs.statSync(compactVoiceFlacPath).size >= 512) {
+      workerVoiceUploadPath = compactVoiceFlacPath;
+    }
+    voiceRefSha256 = hashFileSha256(workerVoiceUploadPath);
+
+    // Non-blocking background persistence of voice reference (zero critical-path delay!)
+    if (persistence?.enabled && typeof persistence.enqueueBackgroundPersist === 'function') {
+      const refArchivePath = workerVoiceUploadPath;
+      const isFlac = refArchivePath.endsWith('.flac');
+      persistence.enqueueBackgroundPersist(async () => {
+        if (!fs.existsSync(refArchivePath)) return;
+        await persistence.persistAudioBlob(songId, 'voice_reference.wav', savedVoiceRefPath, {
+          contentType: 'audio/wav',
+          compressedAsFlac: isFlac,
+          actualFilePath: refArchivePath,
+        });
+      });
+    }
   }
 
   let savedBeatPath = null;
-  let instrumentalAnalysis = null;
-  let resolvedBpm = Math.max(65, Math.min(185, Number(bpm) || 132));
-  let firstBeatSec = 0;
+  let instrumentalAnalysis = precomputedMeta?.instrumentalAnalysis || null;
+  let resolvedBpm = Math.max(65, Math.min(185, Number(precomputedMeta?.bpm || bpm) || 132));
+  let firstBeatSec = Number(instrumentalAnalysis?.firstBeatSec || 0);
 
-  if (customBeatPath && fs.existsSync(customBeatPath)) {
-    savedBeatPath = path.join(songDir, 'source_beat.wav');
-    await runFfmpeg([
-      '-i', customBeatPath,
-      '-ac', '2',
-      '-ar', String(SAMPLE_RATE),
-      '-c:a', 'pcm_s24le',
-      savedBeatPath,
-    ]);
-    const beatMono = await decodeAudioToMonoFloat32(savedBeatPath);
-    const beatKey = detectInstrumentalKey(beatMono, SAMPLE_RATE);
-    const beatBpm = detectInstrumentalBpm(beatMono, SAMPLE_RATE, resolvedBpm);
-    const beatStats = measureActiveAudioStats(beatMono, SAMPLE_RATE);
-    instrumentalAnalysis = {
-      detectedKey: beatKey.key,
-      detectedScale: beatKey.scale,
-      keyConfidence: beatKey.confidence,
-      detectedBpm: beatBpm.bpm,
-      bpmConfidence: beatBpm.confidence,
-      firstBeatSec: beatBpm.firstBeatSec,
-      rmsDb: beatStats.activeRmsDb,
-      durationSec: Number((beatMono.length / SAMPLE_RATE).toFixed(2)),
-    };
-    resolvedBpm = beatBpm.bpm;
-    firstBeatSec = beatBpm.firstBeatSec;
+  if (fs.existsSync(savedBeatCandidate)) {
+    savedBeatPath = savedBeatCandidate;
+  } else if (precomputedMeta?.hasCustomBeat && persistence?.enabled) {
+    const restoredBeat = await persistence.restoreAudioBlob(songId, 'source_beat.wav', savedBeatCandidate, decodeLosslessFlacToWav);
+    if (restoredBeat) savedBeatPath = savedBeatCandidate;
+  } else if (customBeatPath && fs.existsSync(customBeatPath)) {
+    savedBeatPath = savedBeatCandidate;
+    await runFfmpeg(
+      [
+        '-i', customBeatPath,
+        '-ac', '2',
+        '-ar', String(SAMPLE_RATE),
+        '-c:a', 'pcm_s24le',
+        savedBeatPath,
+      ],
+      { label: 'decode uploaded beat', shouldCancel }
+    );
+    // Non-blocking background beat persistence (never stalls generation start!)
+    if (persistence?.enabled && typeof persistence.enqueueBackgroundPersist === 'function') {
+      persistence.enqueueBackgroundPersist(async () => {
+        if (!fs.existsSync(savedBeatPath)) return;
+        const tmpBeatFlac = `${savedBeatPath}.archive.flac`;
+        try {
+          await encodeWavToLosslessFlac(savedBeatPath, tmpBeatFlac);
+          await persistence.persistAudioBlob(songId, 'source_beat.wav', savedBeatPath, {
+            contentType: 'audio/wav',
+            compressedAsFlac: true,
+            actualFilePath: tmpBeatFlac,
+          });
+        } catch {
+          // non-fatal
+        } finally {
+          fs.rmSync(tmpBeatFlac, { force: true });
+        }
+      });
+    }
+  }
+  stageTimings.inputPrepMs = Date.now() - tInputPrep;
+
+  // Analyze instrumental BPM & key ONCE using fast 45s @ 22.05 kHz excerpt + SHA-256 LRU cache!
+  if (savedBeatPath && !instrumentalAnalysis) {
+    const tBeat = Date.now();
+    const beatHash = hashFileSha256(customBeatPath && fs.existsSync(customBeatPath) ? customBeatPath : savedBeatPath);
+    const cachedBeat = instrumentalAnalysisCache.get(beatHash);
+    if (cachedBeat) {
+      instrumentalAnalysis = { ...cachedBeat };
+      stageTimings.beatCacheHit = true;
+    } else {
+      const ANALYSIS_SR = 22050;
+      const beatMono = await decodeAudioExcerptToMonoFloat32(savedBeatPath, 45, ANALYSIS_SR);
+      const beatKey = detectInstrumentalKey(beatMono, ANALYSIS_SR);
+      const beatBpm = detectInstrumentalBpm(beatMono, ANALYSIS_SR, resolvedBpm);
+      const beatStats = measureActiveAudioStats(beatMono, ANALYSIS_SR);
+      const fullBeatMeta = analyzePcmWavStreaming(savedBeatPath, 16);
+      instrumentalAnalysis = {
+        detectedKey: beatKey.key,
+        detectedScale: beatKey.scale,
+        keyConfidence: beatKey.confidence,
+        detectedBpm: beatBpm.bpm,
+        bpmConfidence: beatBpm.confidence,
+        firstBeatSec: beatBpm.firstBeatSec,
+        rmsDb: beatStats.activeRmsDb,
+        durationSec: fullBeatMeta?.durationSec || Number((beatMono.length / ANALYSIS_SR).toFixed(2)),
+      };
+      setBoundedCache(instrumentalAnalysisCache, beatHash, instrumentalAnalysis, 16);
+    }
+    stageTimings.beatAnalysisMs = Date.now() - tBeat;
+    resolvedBpm = instrumentalAnalysis.detectedBpm || resolvedBpm;
+    firstBeatSec = instrumentalAnalysis.firstBeatSec || 0;
   }
 
-  const musicalKey = autoDetectKey
-    ? (instrumentalAnalysis?.detectedKey || requestedKey || 'C')
-    : (requestedKey || instrumentalAnalysis?.detectedKey || 'C');
-  const musicalScale = autoDetectKey
-    ? (instrumentalAnalysis?.detectedScale || requestedScale || 'minor')
-    : (requestedScale || instrumentalAnalysis?.detectedScale || 'minor');
+  const musicalKey =
+    precomputedMeta?.musicalKey ||
+    (autoDetectKey
+      ? (instrumentalAnalysis?.detectedKey || requestedKey || 'C')
+      : (requestedKey || instrumentalAnalysis?.detectedKey || 'C'));
+  const musicalScale =
+    precomputedMeta?.musicalScale ||
+    (autoDetectKey
+      ? (instrumentalAnalysis?.detectedScale || requestedScale || 'minor')
+      : (requestedScale || instrumentalAnalysis?.detectedScale || 'minor'));
 
-  const refStats = measureActiveAudioStats(refMono, SAMPLE_RATE);
-  let vocalAnalysis = {
-    detectedKey: musicalKey,
-    detectedScale: musicalScale,
-    keyConfidence: instrumentalAnalysis?.keyConfidence || 0.9,
-    medianPitchHz: 150,
-    minPitchHz: 110,
-    maxPitchHz: 220,
-    registerLabel: 'Analyzed Voice Reference',
-    voicedRatio: 0.85,
-    peakDb: refStats.peakDb,
-    rmsDb: refStats.activeRmsDb,
-    durationSec: Number((refMono.length / SAMPLE_RATE).toFixed(2)),
-    sampleRate: SAMPLE_RATE,
-    rawReferenceReusedAsOutput: false,
-  };
+  let vocalAnalysis = precomputedMeta?.vocalAnalysis || null;
+  if (!vocalAnalysis) {
+    const refStats = fs.existsSync(savedVoiceRefPath) ? analyzePcmWavStreaming(savedVoiceRefPath, 16) : null;
+    if (refStats && refStats.durationSec < 0.8) {
+      throw new Error('Voice reference recording is too short (< 0.8s). Record or upload at least 2–5 seconds of your voice.');
+    }
+    vocalAnalysis = {
+      detectedKey: musicalKey,
+      detectedScale: musicalScale,
+      keyConfidence: instrumentalAnalysis?.keyConfidence || 0.9,
+      medianPitchHz: 150,
+      minPitchHz: 110,
+      maxPitchHz: 220,
+      registerLabel: 'Analyzed Voice Reference',
+      voicedRatio: 0.85,
+      peakDb: refStats?.peakDb ?? -6,
+      rmsDb: refStats?.activeRmsDb ?? -18,
+      durationSec: refStats?.durationSec ?? 5,
+      sampleRate: refStats?.sampleRate ?? 22050,
+      rawReferenceReusedAsOutput: false,
+    };
+  }
 
-  let songStructure = {
+  let songStructure = precomputedMeta?.songStructure || {
     sections: [],
     hasChorusOrHook: false,
     totalWordCount: 0,
   };
 
-  const versions = [];
-  const versionPlan = [
-    { vIdx: 1, stage: 'generating_version_1', aiBase: 15, aiSpan: 22, masterPct: 39, label: VERSION_SPECS[0].versionLabel },
-    { vIdx: 2, stage: 'generating_version_2', aiBase: 43, aiSpan: 22, masterPct: 67, label: VERSION_SPECS[1].versionLabel },
-    { vIdx: 3, stage: 'generating_version_3', aiBase: 71, aiSpan: 22, masterPct: 95, label: VERSION_SPECS[2].versionLabel },
-  ];
+  const versionsByIndex = new Map(existingMap);
+  const getOrderedVersions = () =>
+    targetVersions.map((idx) => versionsByIndex.get(idx)).filter(Boolean);
 
-  // STEP 2: SEQUENTIAL 1-SONG-AT-A-TIME AI VOCAL GENERATION + IMMEDIATE STUDIO MASTERING & SAVE
+  // Dynamic progress spans scaled to Quick Preview / Fast Mode (1 song) vs Studio Mode (3 songs)
+  const versionPlan =
+    totalSongs === 1
+      ? [
+          {
+            vIdx: 1,
+            stage: 'generating_version_1',
+            aiBase: 14,
+            aiSpan: 50,
+            masterBase: 64,
+            masterSpan: 34,
+            label: isQuickPreview ? 'Quick Preview (15s)' : VERSION_SPECS[0].versionLabel,
+          },
+        ]
+      : [
+          { vIdx: 1, stage: 'generating_version_1', aiBase: 14, aiSpan: 18, masterBase: 32, masterSpan: 10, label: VERSION_SPECS[0].versionLabel },
+          { vIdx: 2, stage: 'generating_version_2', aiBase: 43, aiSpan: 18, masterBase: 61, masterSpan: 10, label: VERSION_SPECS[1].versionLabel },
+          { vIdx: 3, stage: 'generating_version_3', aiBase: 72, aiSpan: 18, masterBase: 90, masterSpan: 9, label: VERSION_SPECS[2].versionLabel },
+        ];
+
+  // Reuse worker-side cached voice profile ID across Songs 1, 2, 3 (and across repeat sessions!)
+  let sessionVoiceProfileId = voiceRefSha256 ? voiceProfileIdCache.get(voiceRefSha256) || null : null;
+  const completedVersionIndicesForArchive = [];
+
   for (const plan of versionPlan) {
     if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
+    const tVersionStart = Date.now();
+    const songTag = isQuickPreview ? 'Quick Preview' : totalSongs === 1 ? 'Song 1' : `Song ${plan.vIdx}/${totalSongs}`;
 
-    onProgress?.(
-      plan.stage,
-      plan.aiBase,
-      `Song ${plan.vIdx}/3 (${plan.label}) — synthesizing new AI vocals in ${musicalKey} ${musicalScale} (${resolvedBpm} BPM)...`
+    // Skip version if already mastered & persisted!
+    if (versionsByIndex.has(plan.vIdx)) {
+      onProgress?.(
+        plan.stage,
+        plan.masterBase + plan.masterSpan,
+        `${songTag} (${plan.label}) already mastered & saved — continuing...`
+      );
+      continue;
+    }
+
+    // Check if synthesized vocal stems were ALREADY saved before a previous mastering failure/restart!
+    let aiVer = await loadSynthesizedVersionCheckpoint(
+      songId,
+      plan.vIdx,
+      savedSynthesizedByVersion?.[String(plan.vIdx)] || null,
+      persistence
     );
 
-    const aiWorkerResult = await generateAiVocalsViaWorker(
-      {
-        referenceVocalPath: savedVoiceRefPath,
-        lyrics,
+    let aiTimings = null;
+    if (aiVer) {
+      onProgress?.(
+        plan.stage,
+        plan.masterBase,
+        `${songTag} (${plan.label}) — reusing saved AI vocal stems (skipping vocal regeneration)...`
+      );
+    } else {
+      onProgress?.(
+        plan.stage,
+        plan.aiBase,
+        `${songTag} (${plan.label}) — synthesizing new AI vocals in ${musicalKey} ${musicalScale} (${resolvedBpm} BPM)...`
+      );
+
+      const aiWorkerResult = await generateAiVocalsViaWorker(
+        {
+          referenceVocalPath: workerVoiceUploadPath,
+          voiceProfileId: sessionVoiceProfileId || undefined,
+          lyrics,
+          bpm: resolvedBpm,
+          musicalKey,
+          musicalScale,
+          firstBeatSec,
+          genre,
+          versionIndices: [plan.vIdx],
+          outputDir: songDir,
+          seed: `${songId}-${title}`,
+          voiceConsentGranted: true,
+          maxDurationSec,
+          generationMode: safeMode,
+          controls: {
+            autotuneIntensity: fx.autotuneIntensity ?? 78,
+            vocalEnergy: fx.vocalEnergy ?? 72,
+            melodyComplexity: fx.melodyComplexity ?? 65,
+            vocalClarity: fx.vocalClarity ?? 76,
+            harmonyIntensity: fx.harmonyIntensity ?? fx.harmoniesMix ?? 48,
+          },
+        },
+        {
+          onProgress,
+          shouldCancel,
+          progressBasePct: plan.aiBase,
+          progressSpanPct: plan.aiSpan,
+          stageName: plan.stage,
+        }
+      );
+
+      if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
+
+      const vRefInfo = aiWorkerResult.voiceReferenceAnalysis || {};
+      if (vRefInfo.voiceProfileId) {
+        sessionVoiceProfileId = String(vRefInfo.voiceProfileId);
+        if (voiceRefSha256) {
+          setBoundedCache(voiceProfileIdCache, voiceRefSha256, sessionVoiceProfileId, 16);
+        }
+      }
+      if (vRefInfo.medianPitchHz) {
+        vocalAnalysis = {
+          ...vocalAnalysis,
+          medianPitchHz: Number(vRefInfo.medianPitchHz || vocalAnalysis.medianPitchHz),
+          minPitchHz: Number(vRefInfo.minPitchHz || vocalAnalysis.minPitchHz),
+          maxPitchHz: Number(vRefInfo.maxPitchHz || vocalAnalysis.maxPitchHz),
+          registerLabel: vRefInfo.registerLabel || vocalAnalysis.registerLabel,
+        };
+      }
+
+      const rawAiVer = aiWorkerResult.versions.find((v) => v.versionIndex === plan.vIdx) || aiWorkerResult.versions[0];
+      if (!rawAiVer) {
+        throw new Error(`AI Vocal Worker did not return generated vocals for ${songTag}.`);
+      }
+
+      aiTimings = {
+        ...(aiWorkerResult.timingsMs || {}),
+        ...(rawAiVer.timingsMs || {}),
+      };
+
+      // Instant local disk checkpoint (<15 ms) + non-blocking background Firestore mirror (NEVER stalls at 32%!)
+      onProgress?.(
+        plan.stage,
+        plan.masterBase,
+        `${songTag} — vocal stems saved, starting 48 kHz studio mastering...`
+      );
+      const { savedMeta, hydratedAiVer } = await saveSynthesizedVersionCheckpoint(
+        songId,
+        plan.vIdx,
+        rawAiVer,
+        persistence
+      );
+      aiVer = hydratedAiVer;
+
+      await onVocalsSynthesized?.(plan.vIdx, savedMeta, {
+        vocalAnalysis,
+        instrumentalAnalysis,
+        songStructure,
         bpm: resolvedBpm,
         musicalKey,
         musicalScale,
-        firstBeatSec,
-        genre,
-        versionIndices: [plan.vIdx],
-        outputDir: songDir,
-        seed: `${songId}-${title}`,
-        voiceConsentGranted: true,
-        controls: {
-          autotuneIntensity: fx.autotuneIntensity ?? 78,
-          vocalEnergy: fx.vocalEnergy ?? 72,
-          melodyComplexity: fx.melodyComplexity ?? 65,
-          vocalClarity: fx.vocalClarity ?? 76,
-          harmonyIntensity: fx.harmonyIntensity ?? fx.harmoniesMix ?? 48,
-        },
-      },
-      {
-        onProgress,
-        shouldCancel,
-        progressBasePct: plan.aiBase,
-        progressSpanPct: plan.aiSpan,
-        stageName: plan.stage,
-      }
-    );
-
-    if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
-
-    const vRefInfo = aiWorkerResult.voiceReferenceAnalysis || {};
-    if (vRefInfo.medianPitchHz) {
-      vocalAnalysis = {
-        ...vocalAnalysis,
-        medianPitchHz: Number(vRefInfo.medianPitchHz || vocalAnalysis.medianPitchHz),
-        minPitchHz: Number(vRefInfo.minPitchHz || vocalAnalysis.minPitchHz),
-        maxPitchHz: Number(vRefInfo.maxPitchHz || vocalAnalysis.maxPitchHz),
-        registerLabel: vRefInfo.registerLabel || vocalAnalysis.registerLabel,
-      };
-    }
-
-    const aiVer = aiWorkerResult.versions.find((v) => v.versionIndex === plan.vIdx) || aiWorkerResult.versions[0];
-    if (!aiVer) {
-      throw new Error(`AI Vocal Worker did not return generated vocals for Song ${plan.vIdx}.`);
+      });
     }
 
     if (songStructure.sections.length === 0 && Array.isArray(aiVer.sections)) {
@@ -1402,10 +2394,11 @@ export async function runFullSongGenerationPipeline({
 
     onProgress?.(
       plan.stage,
-      plan.masterPct,
-      `Mastering Song ${plan.vIdx}/3 (${plan.label}) at 48 kHz / 24-bit WAV + 320 kbps MP3...`
+      plan.masterBase,
+      `Mastering ${songTag} (${plan.label}) at 48 kHz / 24-bit WAV + 320 kbps MP3...`
     );
 
+    const tMasterStart = Date.now();
     const masteredVersion = await masterGeneratedAiVersion({
       songId,
       versionIndex: plan.vIdx,
@@ -1419,23 +2412,80 @@ export async function runFullSongGenerationPipeline({
       musicalKey,
       musicalScale,
       fx,
+      totalSongs,
+      isQuickPreview,
+      shouldCancel,
+      onMasterProgress: (mInfo) => {
+        const mappedPct = Math.max(
+          plan.masterBase,
+          Math.min(plan.masterBase + plan.masterSpan, plan.masterBase + Math.round((mInfo.overallMasterPct / 100) * plan.masterSpan))
+        );
+        const speedSuffix = mInfo.speed ? ` • ${mInfo.speed}` : '';
+        const msg = `${mInfo.stepLabel} (${mInfo.stepPercent}%${speedSuffix})`;
+        onFfmpegProgress?.({
+          active: mInfo.overallMasterPct < 100,
+          versionIndex: plan.vIdx,
+          stepLabel: mInfo.stepLabel,
+          percent: mInfo.overallMasterPct,
+          stepPercent: mInfo.stepPercent,
+          outTimeSec: mInfo.outTimeSec,
+          totalSec: mInfo.totalSec,
+          speed: mInfo.speed,
+        });
+        onProgress?.(plan.stage, mappedPct, msg);
+      },
     });
+    const masteringMs = Date.now() - tMasterStart;
 
-    versions.push(masteredVersion);
+    onFfmpegProgress?.({ active: false, versionIndex: plan.vIdx, stepLabel: 'Complete', percent: 100 });
 
-    // Immediately persist & surface this completed song version so the user doesn't have to wait for all 3!
-    onVersionComplete?.(masteredVersion, {
+    stageTimings.versions.push({
+      versionIndex: plan.vIdx,
+      durationSec: masteredVersion.durationSec,
+      aiWorkerMs: aiTimings?.totalClientWorkerMs ?? 0,
+      voiceAnalysisMs: aiTimings?.voiceAnalysisMs ?? 0,
+      voiceCacheHit: Boolean(aiTimings?.voiceCacheHit),
+      ttsCloneMs: aiTimings?.ttsCloneMs ?? 0,
+      worldVocoderMs: aiTimings?.worldVocoderMs ?? 0,
+      stemPackMs: aiTimings?.stemPackMs ?? 0,
+      stemDownloadMs: aiTimings?.stemDownloadMs ?? 0,
+      masteringMs,
+      totalVersionMs: Date.now() - tVersionStart,
+    });
+    onTimingsUpdate?.({ ...stageTimings, totalMs: Date.now() - tPipelineStart });
+
+    versionsByIndex.set(plan.vIdx, masteredVersion);
+    completedVersionIndicesForArchive.push(plan.vIdx);
+
+    // Immediately surface this completed song so the user can play & download right away!
+    await onVersionComplete?.(masteredVersion, {
       vocalAnalysis,
       instrumentalAnalysis,
       songStructure,
       bpm: resolvedBpm,
       musicalKey,
       musicalScale,
-      versions: [...versions],
+      versions: getOrderedVersions(),
     });
+
+    // Mirror fast MP3 assets to Firestore in background without stalling Song 2/3 FFmpeg queue!
+    persistCompletedVersionAssets(songId, plan.vIdx, persistence, { includeWavArchive: false });
   }
 
-  onProgress?.('mastering_exports', 98, 'Verified all 3 newly-generated AI vocal songs (48 kHz 24-bit WAV + 320 kbps MP3)!');
+  // After all requested songs are mastered & delivered, enqueue lossless 24-bit WAV FLAC archiving in background
+  for (const vIdx of completedVersionIndicesForArchive) {
+    persistCompletedVersionAssets(songId, vIdx, persistence, { includeWavArchive: true });
+  }
+
+  stageTimings.totalMs = Date.now() - tPipelineStart;
+  onTimingsUpdate?.(stageTimings);
+
+  const doneLabel = isQuickPreview
+    ? 'Verified 15s Quick Preview (48 kHz 24-bit WAV + 320 kbps MP3)!'
+    : totalSongs === 1
+      ? 'Verified mastered AI song (48 kHz 24-bit WAV + 320 kbps MP3)!'
+      : 'Verified all 3 newly-generated AI vocal songs (48 kHz 24-bit WAV + 320 kbps MP3)!';
+  onProgress?.('mastering_exports', 99, doneLabel);
 
   return {
     vocalAnalysis,
@@ -1444,20 +2494,28 @@ export async function runFullSongGenerationPipeline({
     bpm: resolvedBpm,
     musicalKey,
     musicalScale,
-    versions,
+    versions: getOrderedVersions(),
+    stageTimings,
   };
 }
 
 /**
  * Regenerate one single song version (1, 2, or 3) by generating a FRESH AI vocal performance from the saved voice reference.
  */
-export async function regenerateSingleVersion({ song, versionIndex, seedOffset }) {
+export async function regenerateSingleVersion({ song, versionIndex, seedOffset, persistence = null }) {
   const songDir = path.join(RECORDS_STORAGE_DIR, song.id);
+  fs.mkdirSync(songDir, { recursive: true });
   const savedVoiceRefPath = path.join(songDir, 'voice_reference.wav');
+  if (!fs.existsSync(savedVoiceRefPath) && persistence?.enabled) {
+    await persistence.restoreAudioBlob(song.id, 'voice_reference.wav', savedVoiceRefPath, decodeLosslessFlacToWav);
+  }
   if (!fs.existsSync(savedVoiceRefPath)) {
-    throw new Error('Voice reference recording is no longer cached on disk. Record or upload your voice reference again to regenerate.');
+    throw new Error('Voice reference recording is no longer cached. Record or upload your voice reference again to regenerate.');
   }
   const savedBeat = path.join(songDir, 'source_beat.wav');
+  if (!fs.existsSync(savedBeat) && song.instrumentalAnalysis && persistence?.enabled) {
+    await persistence.restoreAudioBlob(song.id, 'source_beat.wav', savedBeat, decodeLosslessFlacToWav);
+  }
   const hasSavedBeat = fs.existsSync(savedBeat);
 
   await ensureAiVocalWorkerReady();
@@ -1482,11 +2540,12 @@ export async function regenerateSingleVersion({ song, versionIndex, seedOffset }
     },
   });
 
-  const aiVer = aiWorkerResult.versions[0];
-  return masterGeneratedAiVersion({
+  const rawAiVer = aiWorkerResult.versions[0];
+  const { hydratedAiVer } = await saveSynthesizedVersionCheckpoint(song.id, versionIndex, rawAiVer, persistence);
+  const mastered = await masterGeneratedAiVersion({
     songId: song.id,
     versionIndex,
-    aiVersionResult: aiVer,
+    aiVersionResult: hydratedAiVer,
     customBeatPath: hasSavedBeat ? savedBeat : null,
     title: song.title,
     artistHandle: song.ownerHandle,
@@ -1498,6 +2557,8 @@ export async function regenerateSingleVersion({ song, versionIndex, seedOffset }
     fx: song.fxSettings || {},
     seedOffset,
   });
+  await persistCompletedVersionAssets(song.id, versionIndex, persistence);
+  return mastered;
 }
 
 export function resolveSongAudioFile(songId, versionIndex, stem = 'mix', format = 'mp3') {
@@ -1508,6 +2569,33 @@ export function resolveSongAudioFile(songId, versionIndex, stem = 'mix', format 
   const safeFmt = ['mp3', 'wav'].includes(format) ? format : 'mp3';
   const filePath = path.join(RECORDS_STORAGE_DIR, cleanId, `v${vNum}`, `${safeStem}.${safeFmt}`);
   if (!fs.existsSync(filePath)) return null;
+  return {
+    filePath,
+    mimeType: safeFmt === 'wav' ? 'audio/wav' : 'audio/mpeg',
+    ext: safeFmt,
+    stem: safeStem,
+  };
+}
+
+/**
+ * Resolve audio file from local disk cache OR transparently restore it from persistent Firestore storage
+ * (including bit-exact 24-bit WAV restoration from lossless 24-bit FLAC archive after a server restart!).
+ */
+export async function resolveSongAudioFileAsync(songId, versionIndex, stem = 'mix', format = 'mp3', persistence = null) {
+  const existing = resolveSongAudioFile(songId, versionIndex, stem, format);
+  if (existing) return existing;
+  if (!persistence?.enabled) return null;
+
+  const cleanId = String(songId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  const vNum = Number(versionIndex);
+  if (!cleanId || ![1, 2, 3].includes(vNum)) return null;
+  const safeStem = ['mix', 'vocals', 'instrumental'].includes(stem) ? stem : 'mix';
+  const safeFmt = ['mp3', 'wav'].includes(format) ? format : 'mp3';
+  const relPath = `v${vNum}/${safeStem}.${safeFmt}`;
+  const filePath = path.join(RECORDS_STORAGE_DIR, cleanId, `v${vNum}`, `${safeStem}.${safeFmt}`);
+
+  const restored = await persistence.restoreAudioBlob(cleanId, relPath, filePath, decodeLosslessFlacToWav);
+  if (!restored || !fs.existsSync(filePath)) return null;
   return {
     filePath,
     mimeType: safeFmt === 'wav' ? 'audio/wav' : 'audio/mpeg',

@@ -66,7 +66,8 @@ export function inspectLocalAiWorkerInstall() {
   const venvPython = path.join(AI_WORKER_DIR, '.venv', 'bin', 'python');
   const venvUvicorn = path.join(AI_WORKER_DIR, '.venv', 'bin', 'uvicorn');
   const serverScript = path.join(AI_WORKER_DIR, 'server.py');
-  const kokoroModel = path.join(AI_WORKER_DIR, 'models', 'kokoro', 'kokoro-v1.0.onnx');
+  const kokoroInt8 = path.join(AI_WORKER_DIR, 'models', 'kokoro', 'kokoro-v1.0.int8.onnx');
+  const kokoroFp32 = path.join(AI_WORKER_DIR, 'models', 'kokoro', 'kokoro-v1.0.onnx');
   const kokoroVoices = path.join(AI_WORKER_DIR, 'models', 'kokoro', 'voices-v1.0.bin');
   const ovConfig = path.join(AI_WORKER_DIR, 'models', 'openvoice_v2', 'config.json');
   const ovCkpt = path.join(AI_WORKER_DIR, 'models', 'openvoice_v2', 'checkpoint.pth');
@@ -74,7 +75,7 @@ export function inspectLocalAiWorkerInstall() {
   const missing = [];
   if (!fs.existsSync(serverScript)) missing.push('ai-worker/server.py');
   if (!fs.existsSync(venvUvicorn)) missing.push('Python AI environment (ai-worker/.venv with kokoro-onnx, torch, pyworld, fastapi, uvicorn)');
-  if (!fs.existsSync(kokoroModel) || !fs.existsSync(kokoroVoices)) {
+  if ((!fs.existsSync(kokoroInt8) && !fs.existsSync(kokoroFp32)) || !fs.existsSync(kokoroVoices)) {
     missing.push('Kokoro-82M v1.0 ONNX weights (Apache 2.0) — run `python ai-worker/download_models.py`');
   }
   if (!fs.existsSync(ovConfig) || !fs.existsSync(ovCkpt)) {
@@ -271,20 +272,29 @@ export async function getAiWorkerStatus() {
 }
 
 async function downloadRemoteStemToFile(url, destPath) {
-  const res = await fetch(url, {
-    headers: buildWorkerHeaders(),
-    signal: AbortSignal.timeout(90000),
-  });
-  if (!res.ok || !res.body) {
-    throw new Error(`Failed downloading AI vocal stem (${res.status}) from ${url}`);
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: buildWorkerHeaders(),
+        signal: AbortSignal.timeout(180000),
+      });
+      if (!res.ok || !res.body) {
+        throw new Error(`Failed downloading AI vocal stem (${res.status}) from ${url}`);
+      }
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      const writeStream = fs.createWriteStream(destPath);
+      await pipeline(Readable.fromWeb(res.body), writeStream);
+      if (!fs.existsSync(destPath) || fs.statSync(destPath).size < 1024) {
+        throw new Error(`Downloaded AI vocal stem is empty or corrupted: ${path.basename(destPath)}`);
+      }
+      return destPath;
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 1500));
+    }
   }
-  fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  const writeStream = fs.createWriteStream(destPath);
-  await pipeline(Readable.fromWeb(res.body), writeStream);
-  if (!fs.existsSync(destPath) || fs.statSync(destPath).size < 1024) {
-    throw new Error(`Downloaded AI vocal stem is empty or corrupted: ${path.basename(destPath)}`);
-  }
-  return destPath;
+  throw lastErr;
 }
 
 /**
@@ -306,36 +316,52 @@ async function generateAiVocalsRemoteAsync(url, payload, options = {}) {
   if (shouldCancel?.()) {
     throw new Error('Generation cancelled by user.');
   }
-  if (!payload.referenceVocalPath || !fs.existsSync(payload.referenceVocalPath)) {
-    throw new Error('Voice reference WAV file is missing before remote AI worker upload.');
-  }
-  const refB64 = fs.readFileSync(payload.referenceVocalPath).toString('base64');
 
-  // Bounded create-job request (max 1 retry on transient 502/503/504 gateway hiccup)
+  const reqStartMs = Date.now();
+  const buildCreateBody = (includeAudio) => {
+    const body = {
+      voiceProfileId: payload.voiceProfileId || undefined,
+      lyrics: payload.lyrics,
+      bpm: payload.bpm,
+      musicalKey: payload.musicalKey,
+      musicalScale: payload.musicalScale,
+      firstBeatSec: payload.firstBeatSec,
+      genre: payload.genre,
+      versionIndices: payload.versionIndices || [1],
+      seed: payload.seed || 'clout',
+      voiceConsentGranted: Boolean(payload.voiceConsentGranted),
+      maxDurationSec: payload.maxDurationSec ?? undefined,
+      generationMode: payload.generationMode || undefined,
+      controls: payload.controls || {},
+    };
+    if (includeAudio) {
+      if (!payload.referenceVocalPath || !fs.existsSync(payload.referenceVocalPath)) {
+        throw new Error('Voice reference file is missing before remote AI worker upload.');
+      }
+      body.referenceVocalBase64 = fs.readFileSync(payload.referenceVocalPath).toString('base64');
+      body.referenceFilename = path.basename(payload.referenceVocalPath);
+    }
+    return JSON.stringify(body);
+  };
+
+  // Fast path: if we already have a voiceProfileId cached on the worker, omit audio payload (0-byte upload!).
+  // If worker replies 409 VOICE_PROFILE_CACHE_MISS (e.g., cold container recycle), upload compact voice ref once.
+  let includeAudio = !payload.voiceProfileId;
   let createRes = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
     createRes = await fetch(`${url}/v2/jobs`, {
       method: 'POST',
       headers: buildWorkerHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        referenceVocalBase64: refB64,
-        referenceFilename: path.basename(payload.referenceVocalPath),
-        lyrics: payload.lyrics,
-        bpm: payload.bpm,
-        musicalKey: payload.musicalKey,
-        musicalScale: payload.musicalScale,
-        firstBeatSec: payload.firstBeatSec,
-        genre: payload.genre,
-        versionIndices: payload.versionIndices || [1],
-        seed: payload.seed || 'clout',
-        voiceConsentGranted: Boolean(payload.voiceConsentGranted),
-        controls: payload.controls || {},
-      }),
+      body: buildCreateBody(includeAudio),
       signal: AbortSignal.timeout(60000),
     });
+    if (createRes.status === 409 && !includeAudio) {
+      includeAudio = true;
+      continue;
+    }
     if (createRes.ok || ![502, 503, 504].includes(createRes.status)) break;
-    await new Promise((r) => setTimeout(r, 3000));
+    await new Promise((r) => setTimeout(r, 2500));
   }
 
   if (!createRes || !createRes.ok) {
@@ -356,7 +382,8 @@ async function generateAiVocalsRemoteAsync(url, payload, options = {}) {
   }
 
   const startedAt = Date.now();
-  const maxWaitMs = 240000; // Bounded 4-minute max per individual song
+  const maxWaitSec = Math.max(120, Math.min(900, Number(process.env.CLOUT_AI_SONG_TIMEOUT_SEC) || 480));
+  const maxWaitMs = maxWaitSec * 1000;
   let finalJob = null;
   let consecutivePollFailures = 0;
   let lastForwardedMessage = '';
@@ -367,7 +394,7 @@ async function generateAiVocalsRemoteAsync(url, payload, options = {}) {
       if (shouldCancel?.()) {
         throw new Error('Generation cancelled by user.');
       }
-      await new Promise((r) => setTimeout(r, 1500));
+      await new Promise((r) => setTimeout(r, 1000));
       if (shouldCancel?.()) {
         throw new Error('Generation cancelled by user.');
       }
@@ -424,13 +451,14 @@ async function generateAiVocalsRemoteAsync(url, payload, options = {}) {
     }
 
     if (!finalJob) {
-      throw new Error('Remote AI Vocal Worker timed out on this song (exceeded 4 minutes). Please retry with shorter lyrics or check worker health.');
+      throw new Error(`Remote AI Vocal Worker timed out on this song (exceeded ${Math.round(maxWaitSec / 60)} minutes). Please retry or check worker health.`);
     }
 
     if (shouldCancel?.()) {
       throw new Error('Generation cancelled by user.');
     }
 
+    const tDownloadStart = Date.now();
     const hydratedVersions = [];
     for (const ver of finalJob.versions || []) {
       const vIdx = Number(ver.versionIndex);
@@ -464,12 +492,18 @@ async function generateAiVocalsRemoteAsync(url, payload, options = {}) {
         ...paths,
       });
     }
+    const stemDownloadMs = Date.now() - tDownloadStart;
 
     return {
       ok: true,
       device: finalJob.device || 'remote',
       voiceReferenceAnalysis: finalJob.voiceReferenceAnalysis || {},
       versions: hydratedVersions,
+      timingsMs: {
+        ...(finalJob.timingsMs || {}),
+        stemDownloadMs,
+        totalClientWorkerMs: Date.now() - reqStartMs,
+      },
     };
   } finally {
     // Best-effort remote temp cleanup (also signals cancellation if still running!)

@@ -29,6 +29,7 @@ import { apiRequest, uploadAudioBlobInChunks } from '../utils/api';
 import {
   ArtistCollaborationRecord,
   GenerationJobStatus,
+  GenerationMode,
   MicHardwareProfileId,
   MUSIC_GENRES,
   MusicAlbumRecord,
@@ -92,6 +93,13 @@ function guessAudioExt(blob: Blob, name = ''): string {
   return 'webm';
 }
 
+function formatDurationClock(totalSec: number): string {
+  const s = Math.max(0, Math.round(totalSec));
+  const m = Math.floor(s / 60);
+  const rem = String(s % 60).padStart(2, '0');
+  return `${m}:${rem}`;
+}
+
 export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
   initialTab = 'creator',
   initialSocialSubTab = 'charts',
@@ -134,6 +142,7 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
   const [autoDetectKey, setAutoDetectKey] = useState<boolean>(true);
   const [vocalStyle, setVocalStyle] = useState<VocalStyle>('Melodic Flow');
   const [presetId, setPresetId] = useState<VocalPresetId>('melodic_rap');
+  const [generationMode, setGenerationMode] = useState<GenerationMode>('fast_single');
   const [fx, setFx] = useState<VocalFxSettings>(() => ({
     ...cloneFxDefaults('melodic_rap'),
     vocalEnergy: 74,
@@ -271,7 +280,7 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
     return () => window.clearInterval(t);
   }, [activeJob?.jobId, activeJob?.status, activeJob?.startedAt, activeJob?.createdAt]);
 
-  // Resume active background job automatically if the user leaves the studio and comes back
+  // Resume active or retryable background job automatically if the user leaves the studio and comes back
   useEffect(() => {
     if (!currentUserId) return;
     let cancelled = false;
@@ -281,6 +290,10 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
         if (cancelled || !res?.job) return;
         const serverJob = res.job;
         if (serverJob.status === 'queued' || serverJob.status === 'running') {
+          setActiveJob(serverJob);
+          if (serverJob.song) setGeneratedSong(serverJob.song);
+          setWizardStep(7);
+        } else if (serverJob.status === 'failed' && (serverJob.canRetryMastering || serverJob.canResume)) {
           setActiveJob(serverJob);
           if (serverJob.song) setGeneratedSong(serverJob.song);
           setWizardStep(7);
@@ -323,73 +336,109 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
     }
   };
 
-  // Poll active background generation job until completed/failed/cancelled (with progressive song updates!)
+  const handleRetryMastering = async (jobId: string) => {
+    try {
+      const res = await apiRequest<{ job?: GenerationJobStatus }>(`/api/records/jobs/${encodeURIComponent(jobId)}/retry-mastering`, {
+        method: 'POST',
+      });
+      if (res.job) {
+        setActiveJob(res.job);
+        if (res.job.song) setGeneratedSong(res.job.song);
+        setWizardStep(7);
+      }
+      onNotify('Retrying FFmpeg mastering using your saved synthesized AI vocals!');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to retry mastering.', true);
+    }
+  };
+
+  // Bounded short-lived long-poll loop (?wait=12&since=<seq>):
+  // - Never keeps one single HTTP request open across the entire generation
+  // - Streams live AI vocal line updates & real FFmpeg mastering progress smoothly
+  // - Keeps Cloud Run Starter Tier's 1.0 vCPU unthrottled while watching!
   useEffect(() => {
     if (
       !activeJob ||
       activeJob.jobId === 'uploading' ||
+      activeJob.jobId === 'failed_init' ||
       activeJob.status === 'completed' ||
       activeJob.status === 'failed' ||
       activeJob.status === 'cancelled'
     ) {
       return;
     }
+    const targetJobId = activeJob.jobId;
     try {
-      window.localStorage.setItem('clout_records_active_job_id', activeJob.jobId);
+      window.localStorage.setItem('clout_records_active_job_id', targetJobId);
     } catch {
       // ignore storage quota errors
     }
+
     let consecutiveErrors = 0;
     let cancelled = false;
-    const poll = async () => {
-      try {
-        const res = await apiRequest<{ job: GenerationJobStatus }>(`/api/records/jobs/${activeJob.jobId}`);
-        if (cancelled) return;
-        consecutiveErrors = 0;
-        if (res.job) {
-          setActiveJob(res.job);
-          if (res.job.song && res.job.song.versions?.length > 0) {
-            setGeneratedSong(res.job.song);
-          }
-          if (res.job.status === 'completed' && res.job.song) {
-            window.localStorage.removeItem('clout_records_active_job_id');
-            onNotify(`3 genuinely distinct mastered versions of "${res.job.song.title}" are ready to play & download!`);
-            void refreshAllData();
-          } else if (res.job.status === 'failed') {
-            window.localStorage.removeItem('clout_records_active_job_id');
-            onNotify(res.job.error || 'Song generation failed.', true);
-            void refreshAllData();
-          } else if (res.job.status === 'cancelled') {
-            window.localStorage.removeItem('clout_records_active_job_id');
-            void refreshAllData();
-          }
-        }
-      } catch (err) {
-        if (cancelled) return;
-        consecutiveErrors += 1;
-        const msg = err instanceof Error ? err.message : 'Lost connection to audio mastering server.';
-        if (consecutiveErrors >= 5 || msg.toLowerCase().includes('not found')) {
-          setActiveJob((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  status: 'failed',
-                  stage: 'failed',
-                  error: `${msg} Please tap Retry Generation to restart.`,
-                  message: `${msg} Please tap Retry Generation to restart.`,
-                }
-              : null
+    let lastSeq = Number(activeJob.progressSeq || 0);
+
+    const runLongPollLoop = async () => {
+      while (!cancelled) {
+        try {
+          const res = await apiRequest<{ job: GenerationJobStatus }>(
+            `/api/records/jobs/${encodeURIComponent(targetJobId)}?wait=12&since=${lastSeq}`
           );
-          onNotify(msg, true);
+          if (cancelled) return;
+          consecutiveErrors = 0;
+          if (res.job) {
+            lastSeq = Number(res.job.progressSeq || lastSeq + 1);
+            setActiveJob(res.job);
+            if (res.job.song && res.job.song.versions?.length > 0) {
+              setGeneratedSong(res.job.song);
+            }
+            if (res.job.status === 'completed' && res.job.song) {
+              window.localStorage.removeItem('clout_records_active_job_id');
+              onNotify(`3 genuinely distinct mastered versions of "${res.job.song.title}" are ready to play & download!`);
+              void refreshAllData();
+              return;
+            }
+            if (res.job.status === 'failed') {
+              window.localStorage.removeItem('clout_records_active_job_id');
+              onNotify(res.job.error || 'Song generation failed.', true);
+              void refreshAllData();
+              return;
+            }
+            if (res.job.status === 'cancelled') {
+              window.localStorage.removeItem('clout_records_active_job_id');
+              void refreshAllData();
+              return;
+            }
+          }
+          // Brief 120ms yield between bounded long-poll cycles
+          await new Promise((r) => window.setTimeout(r, 120));
+        } catch (err) {
+          if (cancelled) return;
+          consecutiveErrors += 1;
+          const msg = err instanceof Error ? err.message : 'Lost connection to audio mastering server.';
+          if (consecutiveErrors >= 5 || msg.toLowerCase().includes('not found')) {
+            setActiveJob((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    status: 'failed',
+                    stage: 'failed',
+                    error: `${msg} Tap Retry Mastering / Resume to continue from saved progress.`,
+                    message: `${msg} Tap Retry Mastering / Resume to continue from saved progress.`,
+                  }
+                : null
+            );
+            onNotify(msg, true);
+            return;
+          }
+          await new Promise((r) => window.setTimeout(r, 1500));
         }
       }
     };
-    const timer = window.setInterval(() => {
-      void poll();
-    }, 1400);
+
+    void runLongPollLoop();
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
     };
   }, [activeJob?.jobId, activeJob?.status, refreshAllData]);
 
@@ -525,7 +574,12 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
         });
       }
 
-      const res = await apiRequest<{ jobId: string; wallet?: RecordsWalletState }>('/api/records/jobs', {
+      const res = await apiRequest<{
+        jobId: string;
+        generationMode?: GenerationMode;
+        targetVersionsCount?: number;
+        wallet?: RecordsWalletState;
+      }>('/api/records/jobs', {
         method: 'POST',
         body: {
           title: songTitle.trim(),
@@ -538,6 +592,7 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
           autoDetectKey,
           vocalStyle,
           presetId,
+          generationMode,
           voiceConsentGranted: true,
           fxSettings: fx,
           vocalUploadId,
@@ -547,13 +602,22 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
         },
       });
       if (res.wallet) setWallet(res.wallet);
+      const modeTargetCount = res.targetVersionsCount ?? (generationMode === 'studio_triple' ? 3 : 1);
+      const initMsg =
+        generationMode === 'quick_preview'
+          ? 'Analyzing voice reference & generating 15s Quick Preview...'
+          : generationMode === 'fast_single'
+            ? 'Analyzing voice reference & generating your full mastered AI song...'
+            : 'Analyzing voice reference & generating 3 NEW AI vocal songs from your lyrics...';
       setActiveJob({
         jobId: res.jobId,
         ownerUid: currentUserId,
+        generationMode: res.generationMode || generationMode,
+        targetVersionsCount: modeTargetCount,
         status: 'running',
         stage: 'analyzing_vocals',
         progress: 10,
-        message: 'Analyzing voice reference & generating 3 NEW AI vocal songs from your lyrics...',
+        message: initMsg,
         logs: ['AI Vocal Generation job started on Clout Records server.'],
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
@@ -1451,7 +1515,85 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                 ))}
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 18, flexWrap: 'wrap', gap: 8 }}>
+              {/* Generation Speed Mode Selector */}
+              <div
+                style={{
+                  marginTop: 18,
+                  padding: 14,
+                  borderRadius: 12,
+                  background: 'rgba(12,16,32,0.72)',
+                  border: '1px solid rgba(0,229,255,0.28)',
+                }}
+              >
+                <div style={{ fontSize: '0.78rem', fontWeight: 800, color: '#00e5ff', marginBottom: 8, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                  Choose Generation Mode
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))', gap: 9 }}>
+                  {[
+                    {
+                      id: 'quick_preview' as GenerationMode,
+                      name: 'Quick Preview',
+                      badge: '15s Vocals',
+                      desc: 'Generate ~15 seconds of brand-new AI vocals + Auto-Tune to audition your melody fast.',
+                      accent: '#22c55e',
+                    },
+                    {
+                      id: 'fast_single' as GenerationMode,
+                      name: 'Fast Mode',
+                      badge: '1 Full Song',
+                      desc: 'Generate 1 complete full-length mastered song (48 kHz 24-bit WAV + 320 kbps MP3).',
+                      accent: '#00e5ff',
+                    },
+                    {
+                      id: 'studio_triple' as GenerationMode,
+                      name: 'Studio Mode',
+                      badge: '3 Full Songs',
+                      desc: 'Generate 3 unique full-length songs with distinct flows, harmonies, and studio mixes.',
+                      accent: '#f5c542',
+                    },
+                  ].map((opt) => {
+                    const active = generationMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        id={`records-mode-${opt.id}`}
+                        onClick={() => setGenerationMode(opt.id)}
+                        style={{
+                          padding: 11,
+                          borderRadius: 11,
+                          textAlign: 'left',
+                          background: active ? `${opt.accent}20` : 'rgba(255,255,255,0.03)',
+                          border: active ? `2px solid ${opt.accent}` : '1px solid rgba(255,255,255,0.1)',
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                          <span style={{ fontWeight: 800, fontSize: '0.86rem', color: active ? '#fff' : opt.accent }}>
+                            {opt.name}
+                          </span>
+                          <span
+                            style={{
+                              fontSize: '0.67rem',
+                              fontWeight: 800,
+                              padding: '2px 7px',
+                              borderRadius: 999,
+                              background: `${opt.accent}26`,
+                              color: opt.accent,
+                            }}
+                          >
+                            {opt.badge}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', marginTop: 4, lineHeight: 1.38 }}>
+                          {opt.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 16, flexWrap: 'wrap', gap: 8 }}>
                 <button type="button" className="btn-ghost" onClick={() => setWizardStep(5)}>← Back</button>
                 <button
                   type="button"
@@ -1460,13 +1602,18 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                   style={{ padding: '11px 20px', fontSize: '0.92rem' }}
                   onClick={() => void handleGenerateThreeSongs()}
                 >
-                  <Wand2 size={16} /> Generate 3 Unique Mastered Songs
+                  <Wand2 size={16} />{' '}
+                  {generationMode === 'quick_preview'
+                    ? 'Generate 15s Quick Preview'
+                    : generationMode === 'fast_single'
+                      ? 'Generate 1 Full Mastered Song'
+                      : 'Generate 3 Unique Mastered Songs'}
                 </button>
               </div>
             </div>
           )}
 
-          {/* STEP 7: REAL BACKGROUND JOB PROGRESS + 3 COMPLETED DOWNLOADABLE SONGS */}
+          {/* STEP 7: REAL BACKGROUND JOB PROGRESS + COMPLETED DOWNLOADABLE SONGS */}
           {wizardStep === 7 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               {activeJob && activeJob.status !== 'completed' && (() => {
@@ -1474,21 +1621,36 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                 const isCancelled = activeJob.status === 'cancelled';
                 const isActive = activeJob.status === 'queued' || activeJob.status === 'running';
                 const secs = isActive ? Math.max(elapsedClockSec, activeJob.elapsedSec || 0) : (activeJob.elapsedSec || 0);
-                const mins = Math.floor(secs / 60);
-                const remSecs = String(secs % 60).padStart(2, '0');
+                const elapsedLabel = formatDurationClock(secs);
+                const etaSec = typeof activeJob.estimatedRemainingSec === 'number' ? activeJob.estimatedRemainingSec : null;
+                const etaLabel = isActive && etaSec != null && etaSec > 0 ? `~${formatDurationClock(etaSec)}` : null;
+                const jobMode = activeJob.generationMode || generationMode;
+                const targetCount = activeJob.targetVersionsCount ?? (jobMode === 'studio_triple' ? 3 : 1);
                 const stageLabel = String(activeJob.stage || 'running').replace(/_/g, ' ').toUpperCase();
                 const uniqueLogs = (activeJob.logs || []).filter((line, idx, arr) => idx === 0 || line !== arr[idx - 1]).slice(-6);
+                const ff = activeJob.ffmpegProgress;
+                const savedStems = activeJob.savedVocalVersions || [];
+                const activeHeading =
+                  jobMode === 'quick_preview'
+                    ? 'Generating Your 15s Quick Preview...'
+                    : targetCount === 1
+                      ? 'Generating Your Mastered AI Song...'
+                      : 'Generating Your 3 Unique AI Songs...';
                 return (
                   <div className="cq-card" style={{ padding: 20, borderColor: isError ? '#ff4d6d' : isCancelled ? '#f5c542' : '#00e5ff' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
                       <div>
                         <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.18rem' }}>
-                          {isError ? 'Generation Error' : isCancelled ? 'Generation Cancelled' : 'Generating Your 3 Unique AI Songs...'}
+                          {isError ? 'Generation Error' : isCancelled ? 'Generation Cancelled' : activeHeading}
                         </h2>
-                        <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: 2 }}>
-                          Stage: <strong>{stageLabel}</strong> • Elapsed: <strong>{mins}:{remSecs}</strong>
+                        <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)', marginTop: 2 }}>
+                          Stage: <strong>{stageLabel}</strong> • Elapsed: <strong>{elapsedLabel}</strong>
+                          {etaLabel ? <> • Est. Remaining: <strong style={{ color: '#00e5ff' }}>{etaLabel}</strong></> : null}
                           {typeof activeJob.completedVersions === 'number' && activeJob.completedVersions > 0
-                            ? ` • ${activeJob.completedVersions}/3 songs saved`
+                            ? ` • ${activeJob.completedVersions}/${targetCount} ${targetCount === 1 ? 'song' : 'songs'} ready`
+                            : ''}
+                          {savedStems.length > 0
+                            ? ` • Vocals saved: Song ${savedStems.join(', ')}`
                             : ''}
                         </div>
                       </div>
@@ -1511,6 +1673,38 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                     <div style={{ fontSize: '0.86rem', color: isError ? '#ff4d6d' : 'var(--text-primary)', marginBottom: 8 }}>
                       {activeJob.message}
                     </div>
+                    {isActive && ff && ff.active && (
+                      <div
+                        style={{
+                          padding: '9px 11px',
+                          borderRadius: 10,
+                          background: 'rgba(0,229,255,0.08)',
+                          border: '1px solid rgba(0,229,255,0.28)',
+                          marginBottom: 10,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.73rem', marginBottom: 5, gap: 8 }}>
+                          <span style={{ color: '#00e5ff', fontWeight: 700 }}>
+                            FFmpeg Mastering{ff.versionIndex ? ` (Song ${ff.versionIndex})` : ''}: {ff.stepLabel || 'Processing audio'}
+                          </span>
+                          <span style={{ color: 'var(--text-secondary)', fontWeight: 700 }}>
+                            {ff.percent ?? 0}%
+                            {ff.totalSec ? ` • ${(ff.outTimeSec ?? 0).toFixed(1)}s / ${ff.totalSec.toFixed(1)}s` : ''}
+                            {ff.speed ? ` • ${ff.speed}` : ''}
+                          </span>
+                        </div>
+                        <div style={{ height: 6, borderRadius: 999, background: 'rgba(255,255,255,0.1)', overflow: 'hidden' }}>
+                          <div
+                            style={{
+                              width: `${Math.max(0, Math.min(100, ff.percent ?? 0))}%`,
+                              height: '100%',
+                              background: 'linear-gradient(90deg, #00e5ff, #22c55e)',
+                              transition: 'width 0.25s ease',
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
                     <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)', display: 'flex', flexDirection: 'column', gap: 3 }}>
                       {uniqueLogs.map((line, i) => (
                         <div key={i}>• {line}</div>
@@ -1524,8 +1718,23 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                       )}
                       {(isError || isCancelled) && (
                         <>
-                          <button type="button" className="btn-gold" onClick={() => void handleGenerateThreeSongs()}>
-                            Retry Generation
+                          {(activeJob.canRetryMastering || activeJob.canResume) && activeJob.jobId !== 'failed_init' && (
+                            <button
+                              type="button"
+                              className="btn-gold"
+                              onClick={() => void handleRetryMastering(activeJob.jobId)}
+                            >
+                              {activeJob.canRetryMastering
+                                ? 'Retry Mastering (Keep Synthesized Vocals)'
+                                : 'Resume From Saved Progress'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className={activeJob.canRetryMastering || activeJob.canResume ? 'btn-ghost' : 'btn-gold'}
+                            onClick={() => void handleGenerateThreeSongs()}
+                          >
+                            {activeJob.canRetryMastering || activeJob.canResume ? 'Start Fresh Generation' : 'Retry Generation'}
                           </button>
                           <button type="button" className="btn-ghost" onClick={() => setWizardStep(5)}>
                             Back to Vocals
@@ -1535,22 +1744,26 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                     </div>
                     {isActive && (
                       <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: 8 }}>
-                        You can leave Clout Records and return anytime — each song is saved automatically as soon as it finishes.
+                        Synthesized vocals &amp; completed songs are saved immediately — play and download each song as soon as it finishes.
                       </div>
                     )}
                   </div>
                 );
               })()}
 
-              {generatedSong && (
+              {generatedSong && (() => {
+                const targetCount = activeJob?.targetVersionsCount ?? (generatedSong.versions.length >= 2 ? 3 : generatedSong.versions.length);
+                const stillRunning = activeJob && (activeJob.status === 'queued' || activeJob.status === 'running');
+                const badgeText = !stillRunning
+                  ? `${generatedSong.versions.length} MASTERED ${generatedSong.versions.length === 1 ? 'SONG' : 'VERSIONS'} READY`
+                  : `${generatedSong.versions.length}/${targetCount} MASTERED READY (REMAINING PROCESSING...)`;
+                return (
                 <>
                   <div className="cq-card" style={{ padding: 16, borderColor: 'rgba(34,197,94,0.45)' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
                       <div>
                         <span className="cq-pill gold" style={{ marginBottom: 4 }}>
-                          {generatedSong.versions.length >= 3
-                            ? '3 MASTERED VERSIONS READY'
-                            : `${generatedSong.versions.length}/3 MASTERED VERSIONS READY (MORE GENERATING...)`}
+                          {badgeText}
                         </span>
                         <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.3rem' }}>{generatedSong.title}</h2>
                         <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: 2 }}>
@@ -1624,15 +1837,21 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                     ))}
                   </div>
                 </>
-              )}
+                );
+              })()}
 
               {!activeJob && !generatedSong && (
                 <div className="cq-card" style={{ padding: 22, textAlign: 'center' }}>
                   <p style={{ color: 'var(--text-secondary)', marginBottom: 14 }}>
-                    Complete Steps 1–6 (Title, Original Lyrics, Genre, Mood/Tempo, Vocal Recording, and AutoTune Preset), then click below to generate 3 real mastered songs.
+                    Complete Steps 1–6 (Title, Original Lyrics, Genre, Mood/Tempo, Vocal Recording, and AutoTune Preset), then choose Quick Preview, Fast Mode, or Studio Mode.
                   </p>
                   <button type="button" className="btn-gold" onClick={() => void handleGenerateThreeSongs()}>
-                    <Wand2 size={16} /> Generate 3 Unique Songs Now
+                    <Wand2 size={16} />{' '}
+                    {generationMode === 'quick_preview'
+                      ? 'Generate 15s Quick Preview Now'
+                      : generationMode === 'fast_single'
+                        ? 'Generate 1 Full Song Now'
+                        : 'Generate 3 Unique Songs Now'}
                   </button>
                 </div>
               )}
