@@ -1,4 +1,5 @@
 .git/
+.github/
 .env*
 .next/cache/
 node_modules/.cache/
@@ -8,6 +9,9 @@ coverage/
 *.map
 *.d.ts
 *.tsbuildinfo
-ai-worker/.venv/
-ai-worker/models/
+ai-worker/
+.venv/
+venv/
 __pycache__/
+*.pyc
+supabase_setup.sql

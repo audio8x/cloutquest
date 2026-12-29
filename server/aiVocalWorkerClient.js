@@ -106,10 +106,12 @@ async function probeWorkerHealth(url, timeoutMs = 4000) {
     return data && typeof data === 'object' ? { ...data, httpStatus: res.status } : null;
   } catch (err) {
     const code = err?.cause?.code || err?.code || '';
+    const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
     return {
       ok: false,
       ready: false,
       networkError: true,
+      timedOut,
       connectionRefused: code === 'ECONNREFUSED',
       error: err?.message || 'Connection failed',
     };
@@ -127,7 +129,7 @@ export async function ensureAiVocalWorkerReady(options = {}) {
   const workerUrl = getConfiguredWorkerUrl();
   const isRemote = isRemoteWorkerConfigured();
 
-  const existing = await probeWorkerHealth(workerUrl, isRemote ? 5000 : 2500);
+  const existing = await probeWorkerHealth(workerUrl, isRemote ? 15000 : 2500);
   if (existing?.ready) {
     return { url: workerUrl, health: existing, isRemote };
   }
@@ -137,7 +139,7 @@ export async function ensureAiVocalWorkerReady(options = {}) {
     // unless localhost immediately refused the TCP connection.
     const isLocalhostUrl = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(workerUrl);
     if (waitForColdStart && !(isLocalhostUrl && existing?.connectionRefused)) {
-      const maxAttempts = 28; // ~84 seconds max cold-start wake window
+      const maxAttempts = 20; // ~2+ min max cold-start wake window
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         onProgress?.(
           'analyzing_audio',
@@ -145,7 +147,7 @@ export async function ensureAiVocalWorkerReady(options = {}) {
           `Waking remote AI vocal worker (${attempt}/${maxAttempts})...`
         );
         await new Promise((r) => setTimeout(r, 3000));
-        const h = await probeWorkerHealth(workerUrl, 6000);
+        const h = await probeWorkerHealth(workerUrl, 15000);
         if (h?.ready) {
           return { url: workerUrl, health: h, isRemote: true };
         }
@@ -228,14 +230,16 @@ export async function ensureAiVocalWorkerReady(options = {}) {
 export async function getAiWorkerStatus() {
   const workerUrl = getConfiguredWorkerUrl();
   const isRemote = isRemoteWorkerConfigured();
-  const health = await probeWorkerHealth(workerUrl, isRemote ? 3500 : 1200);
+  const isLocalhostUrl = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(workerUrl);
+  const health = await probeWorkerHealth(workerUrl, isRemote ? 12000 : 1200);
   const localInfo = inspectLocalAiWorkerInstall();
 
   const isSleepingRemote =
     isRemote &&
+    !isLocalhostUrl &&
     !health?.ready &&
-    !health?.networkError &&
-    (Boolean(health?.booting) || [502, 503, 504].includes(Number(health?.httpStatus)));
+    !health?.connectionRefused &&
+    (Boolean(health?.booting) || Boolean(health?.timedOut) || [502, 503, 504].includes(Number(health?.httpStatus)));
 
   const missingRequirements = [];
   if (!health?.ready && !isSleepingRemote) {
