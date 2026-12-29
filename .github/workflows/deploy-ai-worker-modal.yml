@@ -45,8 +45,11 @@ jobs:
           CLOUT_AI_WORKER_TOKEN: ${{ secrets.CLOUT_AI_WORKER_TOKEN }}
           MODAL_GPU: ${{ inputs.compute_mode == 'T4' && 'T4' || '' }}
         run: |
-          modal deploy ai-worker/modal_app.py | tee modal_deploy.log
+          export MODAL_TOKEN_ID="$(printf '%s' "$MODAL_TOKEN_ID" | tr -d ' \t\r\n"'\''')"
+          export MODAL_TOKEN_SECRET="$(printf '%s' "$MODAL_TOKEN_SECRET" | tr -d ' \t\r\n"'\''')"
+          modal deploy ai-worker/modal_app.py 2>&1 | tee modal_deploy.log
           WORKER_URL=$(grep -Eo 'https://[a-zA-Z0-9._-]+\.modal\.run' modal_deploy.log | head -n 1 || true)
+          echo "DEPLOYED_WORKER_URL=$WORKER_URL"
           echo "worker_url=$WORKER_URL" >> "$GITHUB_OUTPUT"
           echo "### Clout City Records AI Vocal Worker Deployed!" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -54,12 +57,13 @@ jobs:
             echo "**CLOUT_AI_WORKER_URL**: \`$WORKER_URL\`" >> "$GITHUB_STEP_SUMMARY"
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "Verifying live worker /health endpoint..."
-            curl -fsS --max-time 60 "$WORKER_URL/health" | tee health.json
+            curl -fsS --retry 4 --retry-delay 5 --retry-all-errors --max-time 90 "$WORKER_URL/health" | tee health.json
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo '```json' >> "$GITHUB_STEP_SUMMARY"
             cat health.json >> "$GITHUB_STEP_SUMMARY"
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "Check the deploy log above for your Modal .modal.run URL." >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Could not parse .modal.run URL from modal deploy output."
+            exit 1
           fi

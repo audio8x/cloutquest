@@ -31,7 +31,6 @@ worker_image = (
     .apt_install("libsndfile1", "ffmpeg", "build-essential", "curl")
     .pip_install(
         "torch>=2.3.0",
-        "torchaudio>=2.3.0",
         extra_index_url="https://download.pytorch.org/whl/cpu" if not MODAL_GPU else None,
     )
     .pip_install(
