@@ -25,7 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import { PublicProfile } from '../types';
-import { apiRequest } from '../utils/api';
+import { apiRequest, uploadAudioBlobInChunks } from '../utils/api';
 import {
   ArtistCollaborationRecord,
   GenerationJobStatus,
@@ -81,15 +81,6 @@ interface CloutRecordsHubProps {
   onEnterCityStudio3D: () => void;
   onSignIn: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
-}
-
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('Could not read audio file.'));
-    reader.readAsDataURL(blob);
-  });
 }
 
 function guessAudioExt(blob: Blob, name = ''): string {
@@ -416,8 +407,40 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
         updatedAt: new Date().toISOString(),
       });
 
-      const vocalAudioBase64 = await blobToBase64(vocalBlob);
-      const customBeatBase64 = customBeatBlob ? await blobToBase64(customBeatBlob) : undefined;
+      const vocalExt = guessAudioExt(vocalBlob, vocalName);
+      const vocalUploadId = await uploadAudioBlobInChunks(vocalBlob, vocalExt, (done, total) => {
+        const pct = Math.min(5, Math.max(2, 2 + Math.round((done / Math.max(1, total)) * 3)));
+        const mbDone = (done / (1024 * 1024)).toFixed(1);
+        const mbTot = (total / (1024 * 1024)).toFixed(1);
+        setActiveJob((prev) =>
+          prev
+            ? {
+                ...prev,
+                progress: pct,
+                message: `Uploading voice reference (${mbDone} / ${mbTot} MB)...`,
+              }
+            : prev
+        );
+      });
+
+      let customBeatUploadId: string | undefined;
+      const customBeatExt = customBeatBlob ? guessAudioExt(customBeatBlob, customBeatName) : undefined;
+      if (customBeatBlob && customBeatExt) {
+        customBeatUploadId = await uploadAudioBlobInChunks(customBeatBlob, customBeatExt, (done, total) => {
+          const pct = Math.min(9, Math.max(5, 5 + Math.round((done / Math.max(1, total)) * 4)));
+          const mbDone = (done / (1024 * 1024)).toFixed(1);
+          const mbTot = (total / (1024 * 1024)).toFixed(1);
+          setActiveJob((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  progress: pct,
+                  message: `Uploading instrumental beat (${mbDone} / ${mbTot} MB)...`,
+                }
+              : prev
+          );
+        });
+      }
 
       const res = await apiRequest<{ jobId: string; wallet?: RecordsWalletState }>('/api/records/jobs', {
         method: 'POST',
@@ -434,10 +457,10 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
           presetId,
           voiceConsentGranted: true,
           fxSettings: fx,
-          vocalAudioBase64,
-          vocalFileExt: guessAudioExt(vocalBlob, vocalName),
-          customBeatBase64,
-          customBeatExt: customBeatBlob ? guessAudioExt(customBeatBlob, customBeatName) : undefined,
+          vocalUploadId,
+          vocalFileExt: vocalExt,
+          customBeatUploadId,
+          customBeatExt,
         },
       });
       if (res.wallet) setWallet(res.wallet);
@@ -560,15 +583,16 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
     }
     setVoiceSaving(true);
     try {
-      const sampleAudioBase64 = await blobToBase64(voiceSampleBlob);
+      const sampleFileExt = guessAudioExt(voiceSampleBlob, voiceSampleName);
+      const sampleUploadId = await uploadAudioBlobInChunks(voiceSampleBlob, sampleFileExt);
       const res = await apiRequest<{ voiceProfile: VoiceProfileRecord }>('/api/records/voice-profile', {
         method: 'POST',
         body: {
           displayName: voiceName.trim() || currentProfile?.displayName || 'My Artist Voice',
           consentGranted: true,
           consentStatement: 'I certify this is my own voice and grant Clout Records explicit consent to process it privately.',
-          sampleAudioBase64,
-          sampleFileExt: guessAudioExt(voiceSampleBlob, voiceSampleName),
+          sampleUploadId,
+          sampleFileExt,
         },
       });
       setVoiceProfile(res.voiceProfile);

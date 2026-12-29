@@ -266,7 +266,11 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
 
 const defaultJsonParser = express.json({ limit: '1mb' });
 app.use((req, res, next) => {
-  if (req.path === '/api/records/jobs' || req.path === '/api/records/voice-profile') {
+  if (
+    req.path === '/api/records/jobs' ||
+    req.path === '/api/records/voice-profile' ||
+    req.path.startsWith('/api/records/uploads')
+  ) {
     return next();
   }
   return defaultJsonParser(req, res, next);

@@ -312,6 +312,83 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
     }
   });
 
+  const STAGED_UPLOADS_DIR = path.join(RECORDS_STORAGE_DIR, '_staged_uploads');
+  fs.mkdirSync(STAGED_UPLOADS_DIR, { recursive: true });
+  const stagedUploads = new Map(); // uploadId -> { uid, ext, filePath, receivedBytes, createdAt }
+  const MAX_CHUNKED_UPLOAD_BYTES = 120 * 1024 * 1024; // 120 MB lossless WAV/beat support
+  const rawChunkParser = express.raw({ type: 'application/octet-stream', limit: '8mb' });
+
+  function cleanupExpiredUploads() {
+    const now = Date.now();
+    for (const [id, rec] of stagedUploads.entries()) {
+      if (now - rec.createdAt > 60 * 60 * 1000) {
+        fs.rmSync(rec.filePath, { force: true });
+        stagedUploads.delete(id);
+      }
+    }
+  }
+
+  function consumeStagedUpload(uid, uploadId, destPath) {
+    const cleanId = String(uploadId || '').trim();
+    const rec = stagedUploads.get(cleanId);
+    if (!rec || rec.uid !== uid || !fs.existsSync(rec.filePath)) {
+      throw new Error('Uploaded audio file expired or was not found. Please try uploading again.');
+    }
+    if (rec.receivedBytes < 256) {
+      fs.rmSync(rec.filePath, { force: true });
+      stagedUploads.delete(cleanId);
+      throw new Error('Uploaded audio file is too small or empty.');
+    }
+    try {
+      fs.renameSync(rec.filePath, destPath);
+    } catch {
+      fs.copyFileSync(rec.filePath, destPath);
+      fs.rmSync(rec.filePath, { force: true });
+    }
+    stagedUploads.delete(cleanId);
+    return { bytes: rec.receivedBytes, ext: rec.ext };
+  }
+
+  // Chunked raw binary audio uploads (bypasses Cloud Run's 32 MiB single-request body limit with zero lossy re-encoding!)
+  app.post('/api/records/uploads/init', requireAuth, express.json({ limit: '64kb' }), (req, res) => {
+    cleanupExpiredUploads();
+    const ext = String(req.body?.ext || 'wav').replace(/[^a-z0-9]/gi, '').slice(0, 6) || 'wav';
+    const totalBytes = Number(req.body?.totalBytes || 0);
+    if (totalBytes > MAX_CHUNKED_UPLOAD_BYTES) {
+      return res.status(413).json({ error: 'Audio file exceeds the 120 MB studio upload limit.' });
+    }
+    const uploadId = `up_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+    const filePath = path.join(STAGED_UPLOADS_DIR, `${uploadId}.${ext}`);
+    fs.writeFileSync(filePath, Buffer.alloc(0));
+    stagedUploads.set(uploadId, {
+      uid: req.user.uid,
+      ext,
+      filePath,
+      receivedBytes: 0,
+      createdAt: Date.now(),
+    });
+    return res.status(201).json({ ok: true, uploadId, chunkSizeBytes: 4 * 1024 * 1024 });
+  });
+
+  app.post('/api/records/uploads/:uploadId/chunk', requireAuth, rawChunkParser, (req, res) => {
+    const rec = stagedUploads.get(String(req.params.uploadId || ''));
+    if (!rec || rec.uid !== req.user.uid) {
+      return res.status(404).json({ error: 'Upload session not found or expired.' });
+    }
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (buf.length === 0) {
+      return res.status(400).json({ error: 'Empty upload chunk received.' });
+    }
+    if (rec.receivedBytes + buf.length > MAX_CHUNKED_UPLOAD_BYTES) {
+      fs.rmSync(rec.filePath, { force: true });
+      stagedUploads.delete(req.params.uploadId);
+      return res.status(413).json({ error: 'Audio file exceeds the 120 MB studio upload limit.' });
+    }
+    fs.appendFileSync(rec.filePath, buf);
+    rec.receivedBytes += buf.length;
+    return res.json({ ok: true, receivedBytes: rec.receivedBytes });
+  });
+
   // 3. Start Background AI Song Generation Job (Produces 3 unique real MP3/WAV songs + stems)
   app.post('/api/records/jobs', requireAuth, bigJson, async (req, res) => {
     try {
@@ -328,8 +405,10 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
         presetId = 'melodic_rap',
         voiceConsentGranted = false,
         fxSettings = {},
+        vocalUploadId,
         vocalAudioBase64,
         vocalFileExt = 'wav',
+        customBeatUploadId,
         customBeatBase64,
         customBeatExt = 'mp3',
       } = req.body || {};
@@ -345,7 +424,9 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
       if (!VALID_GENRES.includes(genre)) {
         return res.status(400).json({ error: 'Select one of the 15 supported Clout Records genres.' });
       }
-      if (!vocalAudioBase64 || typeof vocalAudioBase64 !== 'string') {
+      const hasVocalUpload = Boolean(vocalUploadId && typeof vocalUploadId === 'string');
+      const hasVocalBase64 = Boolean(vocalAudioBase64 && typeof vocalAudioBase64 === 'string');
+      if (!hasVocalUpload && !hasVocalBase64) {
         return res.status(400).json({ error: 'Step 5 requires a voice reference recording of your own voice.' });
       }
 
@@ -380,10 +461,18 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
 
       const safeExt = String(vocalFileExt || 'wav').replace(/[^a-z0-9]/gi, '').slice(0, 6) || 'wav';
       const vocalFilePath = path.join(songDir, `input_voice_ref.${safeExt}`);
-      decodeBase64AudioToFile(vocalAudioBase64, vocalFilePath);
+      if (hasVocalUpload) {
+        consumeStagedUpload(req.user.uid, vocalUploadId, vocalFilePath);
+      } else {
+        decodeBase64AudioToFile(vocalAudioBase64, vocalFilePath);
+      }
 
       let customBeatPath = null;
-      if (customBeatBase64 && typeof customBeatBase64 === 'string' && customBeatBase64.length > 200) {
+      if (customBeatUploadId && typeof customBeatUploadId === 'string') {
+        const beatExt = String(customBeatExt || 'wav').replace(/[^a-z0-9]/gi, '').slice(0, 6) || 'wav';
+        customBeatPath = path.join(songDir, `input_beat.${beatExt}`);
+        consumeStagedUpload(req.user.uid, customBeatUploadId, customBeatPath);
+      } else if (customBeatBase64 && typeof customBeatBase64 === 'string' && customBeatBase64.length > 200) {
         const beatExt = String(customBeatExt || 'mp3').replace(/[^a-z0-9]/gi, '').slice(0, 6) || 'mp3';
         customBeatPath = path.join(songDir, `input_beat.${beatExt}`);
         decodeBase64AudioToFile(customBeatBase64, customBeatPath);
@@ -696,7 +785,7 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
 
   app.post('/api/records/voice-profile', requireAuth, bigJson, async (req, res) => {
     try {
-      const { displayName, consentGranted, consentStatement, sampleAudioBase64, sampleFileExt = 'wav' } = req.body || {};
+      const { displayName, consentGranted, consentStatement, sampleUploadId, sampleAudioBase64, sampleFileExt = 'wav' } = req.body || {};
       if (consentGranted !== true) {
         return res.status(400).json({ error: 'Explicit written consent is required before creating an AI voice profile.' });
       }
@@ -708,7 +797,9 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
       if (impersonationErr) {
         return res.status(403).json({ error: impersonationErr });
       }
-      if (!sampleAudioBase64 || typeof sampleAudioBase64 !== 'string') {
+      const hasSampleUpload = Boolean(sampleUploadId && typeof sampleUploadId === 'string');
+      const hasSampleBase64 = Boolean(sampleAudioBase64 && typeof sampleAudioBase64 === 'string');
+      if (!hasSampleUpload && !hasSampleBase64) {
         return res.status(400).json({ error: 'Provide an authorized voice recording sample of your own voice.' });
       }
 
@@ -716,7 +807,11 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
       fs.mkdirSync(tmpDir, { recursive: true });
       const ext = String(sampleFileExt).replace(/[^a-z0-9]/gi, '').slice(0, 6) || 'wav';
       const tmpPath = path.join(tmpDir, `${req.user.uid}_${Date.now()}.${ext}`);
-      decodeBase64AudioToFile(sampleAudioBase64, tmpPath);
+      if (hasSampleUpload) {
+        consumeStagedUpload(req.user.uid, sampleUploadId, tmpPath);
+      } else {
+        decodeBase64AudioToFile(sampleAudioBase64, tmpPath);
+      }
 
       const created = await createAuthorizedVoiceOnProvider({
         uid: req.user.uid,

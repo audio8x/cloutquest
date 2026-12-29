@@ -1247,10 +1247,11 @@ export async function runFullSongGenerationPipeline({
   const songDir = path.join(RECORDS_STORAGE_DIR, songId);
   fs.mkdirSync(songDir, { recursive: true });
 
-  // Decode uploaded recording strictly as 48 kHz mono 24-bit VOICE REFERENCE ONLY
+  // Decode uploaded recording strictly as 48 kHz mono 24-bit VOICE REFERENCE ONLY (capped at 35s for clean embedding + fast remote transfer)
   const savedVoiceRefPath = path.join(songDir, 'voice_reference.wav');
   await runFfmpeg([
     '-i', vocalFilePath,
+    '-t', '35',
     '-ac', '1',
     '-ar', String(SAMPLE_RATE),
     '-c:a', 'pcm_s24le',
