@@ -146,8 +146,14 @@ export const SongVersionCard: React.FC<SongVersionCardProps> = ({
       {version.dspSummary && (
         <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', fontSize: '0.66rem', color: 'var(--text-secondary)' }}>
           <span className="cq-pill muted" style={{ fontSize: '0.64rem', padding: '2px 7px' }}>
-            AutoTune {version.dspSummary.autotuneIntensity}%
+            AutoTune {version.dspSummary.autotuneIntensity}% • {version.dspSummary.retuneSpeedMs}ms
+            {version.dspSummary.humanize != null ? ` • Hum ${version.dspSummary.humanize}%` : ''}
           </span>
+          {version.dspSummary.presetApplied && (
+            <span className="cq-pill muted" style={{ fontSize: '0.64rem', padding: '2px 7px' }}>
+              Preset: {version.dspSummary.presetApplied}
+            </span>
+          )}
           <span className="cq-pill muted" style={{ fontSize: '0.64rem', padding: '2px 7px' }}>
             {version.dspSummary.reverbPreset.replace('_', ' ')} • {version.dspSummary.delayMs}
           </span>

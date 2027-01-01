@@ -4,13 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       compute_mode:
-        description: "Compute mode: cpu (2 cores / 4 GiB RAM, ~40-60s) or T4 (NVIDIA T4 GPU, ~15-25s)"
+        description: "Compute mode: T4 (NVIDIA T4 16GB GPU, fastest ~12-20s), L4 (NVIDIA L4 24GB GPU), or cpu (4 vCPU / 4 GiB RAM)"
         required: true
-        default: "cpu"
+        default: "T4"
         type: choice
         options:
-          - cpu
           - T4
+          - L4
+          - cpu
 
 jobs:
   deploy-modal-worker:
@@ -43,11 +44,20 @@ jobs:
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
           CLOUT_AI_WORKER_TOKEN: ${{ secrets.CLOUT_AI_WORKER_TOKEN }}
-          MODAL_GPU: ${{ inputs.compute_mode == 'T4' && 'T4' || '' }}
+          MODAL_GPU: ${{ inputs.compute_mode == 'cpu' && '' || inputs.compute_mode }}
         run: |
           export MODAL_TOKEN_ID="$(printf '%s' "$MODAL_TOKEN_ID" | tr -d ' \t\r\n"'\''')"
           export MODAL_TOKEN_SECRET="$(printf '%s' "$MODAL_TOKEN_SECRET" | tr -d ' \t\r\n"'\''')"
+          set +e
           modal deploy ai-worker/modal_app.py 2>&1 | tee modal_deploy.log
+          DEPLOY_RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$DEPLOY_RC" -ne 0 ]; then
+            if grep -qiE "workspace.*disabled|billing|suspended|unauthenticated" modal_deploy.log; then
+              echo "::error::Modal rejected deployment because your Modal workspace is disabled, out of credits, or needs token refresh at https://modal.com/settings."
+            fi
+            exit "$DEPLOY_RC"
+          fi
           WORKER_URL=$(grep -Eo 'https://[a-zA-Z0-9._-]+\.modal\.run' modal_deploy.log | head -n 1 || true)
           echo "DEPLOYED_WORKER_URL=$WORKER_URL"
           echo "worker_url=$WORKER_URL" >> "$GITHUB_OUTPUT"

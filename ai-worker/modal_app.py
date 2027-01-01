@@ -22,7 +22,8 @@ import modal
 
 APP_NAME = "clout-ai-vocal-worker"
 WORKER_DIR = Path(__file__).resolve().parent
-MODAL_GPU = (os.environ.get("MODAL_GPU") or "").strip() or None  # e.g. "T4" or None (CPU)
+MODAL_GPU = (os.environ.get("MODAL_GPU") or "").strip() or None  # e.g. "T4", "L4", or None (CPU)
+CONTAINER_MEMORY_MIB = 8192 if MODAL_GPU else 4096
 
 app = modal.App(APP_NAME)
 
@@ -31,6 +32,7 @@ worker_image = (
     .apt_install("libsndfile1", "ffmpeg", "build-essential", "curl")
     .pip_install(
         "torch>=2.3.0",
+        "torchaudio>=2.3.0",
         index_url="https://download.pytorch.org/whl/cpu" if not MODAL_GPU else None,
     )
     .pip_install(
@@ -67,7 +69,7 @@ elif os.environ.get("CLOUT_AI_WORKER_TOKEN"):
 @app.function(
     image=worker_image,
     cpu=4.0,
-    memory=4096,
+    memory=CONTAINER_MEMORY_MIB,
     gpu=MODAL_GPU,
     timeout=600,
     scaledown_window=300,

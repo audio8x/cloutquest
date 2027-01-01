@@ -97,7 +97,19 @@ async function probeWorkerHealth(url, timeoutMs = 4000) {
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
-      return { ok: false, ready: false, httpStatus: res.status };
+      const errorBody = (await res.text().catch(() => '')).trim().replace(/\s+/g, ' ').slice(0, 300);
+      const workspaceDisabled = /workspace\s+\S+\s+is\s+disabled/i.test(errorBody);
+      const spacePaused = /(space\s+is\s+paused|quota\s+exceeded|paused\s+space)/i.test(errorBody);
+      const authError = res.status === 401 || res.status === 403;
+      return {
+        ok: false,
+        ready: false,
+        httpStatus: res.status,
+        errorBody,
+        workspaceDisabled,
+        spacePaused,
+        authError,
+      };
     }
     const contentType = String(res.headers.get('content-type') || '');
     if (!contentType.includes('application/json')) {
@@ -119,9 +131,36 @@ async function probeWorkerHealth(url, timeoutMs = 4000) {
   }
 }
 
+function formatRemoteWorkerFailure(workerUrl, health) {
+  if (health?.workspaceDisabled) {
+    return (
+      `Remote AI Vocal Worker at ${workerUrl} is disabled by Modal (HTTP ${health.httpStatus}: "${health.errorBody}"). ` +
+      `Reactivate the Modal workspace/billing at https://modal.com/settings or rotate MODAL_TOKEN_ID / MODAL_TOKEN_SECRET and redeploy the worker.`
+    );
+  }
+  if (health?.authError) {
+    return (
+      `Remote AI Vocal Worker at ${workerUrl} rejected authentication (HTTP ${health.httpStatus}${health.errorBody ? `: "${health.errorBody}"` : ''}). ` +
+      `Verify CLOUT_AI_WORKER_TOKEN / CLOUT_AI_HF_TOKEN matches the deployed worker.`
+    );
+  }
+  if (health?.spacePaused) {
+    return (
+      `Remote AI Vocal Worker at ${workerUrl} is paused or out of compute quota (HTTP ${health.httpStatus}: "${health.errorBody}").`
+    );
+  }
+  const detail = health?.errorBody
+    ? `HTTP ${health.httpStatus}: ${health.errorBody}`
+    : health?.httpStatus
+      ? `HTTP ${health.httpStatus}`
+      : health?.error || 'unreachable or missing model weights';
+  return `Remote AI Vocal Worker at ${workerUrl} is unavailable (${detail}). Check that the deployed worker is running and its models are loaded.`;
+}
+
 /**
  * Ensures the AI vocal worker is reachable.
  * - When CLOUT_AI_WORKER_URL is set, supports waking a sleeping remote worker (Hugging Face Space / Modal).
+ * - Fails fast on permanent account/auth errors (e.g., disabled Modal workspace or 401/403).
  * - When local, auto-starts the local FastAPI worker if ai-worker/.venv and model weights exist.
  * - Otherwise throws a descriptive error listing exact missing requirements (never falls back to raw vocals).
  */
@@ -136,9 +175,14 @@ export async function ensureAiVocalWorkerReady(options = {}) {
   }
 
   if (isRemote) {
+    if (existing?.workspaceDisabled || existing?.authError || existing?.spacePaused) {
+      throw new Error(formatRemoteWorkerFailure(workerUrl, existing));
+    }
+
     // Allow sleeping remote workers (e.g., Hugging Face Spaces / Modal scale-to-zero) to wake up cleanly,
-    // unless localhost immediately refused the TCP connection.
+    // unless localhost immediately refused the TCP connection or a permanent 404/account error occurred.
     const isLocalhostUrl = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(workerUrl);
+    let lastHealth = existing;
     if (waitForColdStart && !(isLocalhostUrl && existing?.connectionRefused)) {
       const maxAttempts = 20; // ~2+ min max cold-start wake window
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -149,16 +193,17 @@ export async function ensureAiVocalWorkerReady(options = {}) {
         );
         await new Promise((r) => setTimeout(r, 3000));
         const h = await probeWorkerHealth(workerUrl, 15000);
+        lastHealth = h;
         if (h?.ready) {
           return { url: workerUrl, health: h, isRemote: true };
+        }
+        if (h?.workspaceDisabled || h?.authError || h?.spacePaused) {
+          throw new Error(formatRemoteWorkerFailure(workerUrl, h));
         }
         if (isLocalhostUrl && h?.connectionRefused) break;
       }
     }
-    throw new Error(
-      `Configured AI Vocal Worker (${workerUrl}) is unreachable or missing model weights` +
-      (existing?.error ? `: ${existing.error}` : '. Check that your deployed AI worker (Hugging Face Space / Modal / Docker) is running.')
-    );
+    throw new Error(formatRemoteWorkerFailure(workerUrl, lastHealth));
   }
 
   const localInfo = inspectLocalAiWorkerInstall();
@@ -235,36 +280,57 @@ export async function getAiWorkerStatus() {
   const health = await probeWorkerHealth(workerUrl, isRemote ? 12000 : 1200);
   const localInfo = inspectLocalAiWorkerInstall();
 
+  const isPermanentRemoteFailure = Boolean(health?.workspaceDisabled || health?.authError || health?.spacePaused);
   const isSleepingRemote =
     isRemote &&
     !isLocalhostUrl &&
     !health?.ready &&
+    !isPermanentRemoteFailure &&
     !health?.connectionRefused &&
     (Boolean(health?.booting) || Boolean(health?.timedOut) || [502, 503, 504].includes(Number(health?.httpStatus)));
 
   const missingRequirements = [];
   if (!health?.ready && !isSleepingRemote) {
     if (isRemote) {
-      missingRequirements.push(`Remote AI Vocal Worker at ${workerUrl} is unreachable or missing models`);
+      missingRequirements.push(formatRemoteWorkerFailure(workerUrl, health));
     } else if (!localInfo.installedLocally) {
       missingRequirements.push(...localInfo.missing);
       missingRequirements.push('Or set CLOUT_AI_WORKER_URL to your deployed Hugging Face Space / Modal AI worker');
     }
   }
 
+  const diagnosticCode = health?.ready
+    ? 'ready'
+    : health?.workspaceDisabled
+      ? 'modal_workspace_disabled'
+      : health?.authError
+        ? 'worker_auth_failed'
+        : health?.spacePaused
+          ? 'space_paused'
+          : isSleepingRemote
+            ? 'cold_sleeping'
+            : isRemote
+              ? 'remote_unreachable'
+              : localInfo.installedLocally
+                ? 'local_ready'
+                : 'missing_local_models';
+
   return {
     available: Boolean(health?.ready || isSleepingRemote || (!isRemote && localInfo.installedLocally)),
     running: Boolean(health?.ready),
     sleeping: isSleepingRemote,
     remote: isRemote,
+    diagnosticCode,
+    httpStatus: health?.httpStatus || null,
+    errorDetail: health?.errorBody || health?.error || null,
     endpoint: isRemote ? workerUrl : 'local-managed-ai-worker',
     device: health?.device || (isSleepingRemote ? 'remote (wakes on demand)' : localInfo.installedLocally ? 'cpu (auto-starts on demand)' : 'unavailable'),
     cudaAvailable: Boolean(health?.cudaAvailable),
     gpuName: health?.gpuName || null,
     models: health?.models || {
       lyricVocalGenerator: 'Kokoro-82M v1.0 ONNX (Apache 2.0)',
-      voiceCloning: 'OpenVoice v2 ToneColorConverter (MIT)',
-      singingVocoder: 'PyWORLD 48 kHz Singing Vocoder (MIT)',
+      voiceCloning: 'OpenVoice v2 ToneColorConverter FP32 (MIT)',
+      singingVocoder: 'Formant-Preserving Glottal TD-PSOLA Musical Auto-Tune (MIT)',
       optionalGpuSinging: 'ACE-Step 1.5 (MIT) via ACESTEP_API_URL',
     },
     missingRequirements,
@@ -273,25 +339,40 @@ export async function getAiWorkerStatus() {
 
 async function downloadRemoteStemToFile(url, destPath) {
   let lastErr = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 1; attempt <= 4; attempt++) {
     try {
       const res = await fetch(url, {
         headers: buildWorkerHeaders(),
         signal: AbortSignal.timeout(180000),
       });
       if (!res.ok || !res.body) {
-        throw new Error(`Failed downloading AI vocal stem (${res.status}) from ${url}`);
+        const errBody = (await res.text().catch(() => '')).trim().slice(0, 160);
+        throw new Error(`Failed downloading AI vocal stem (HTTP ${res.status}${errBody ? `: ${errBody}` : ''}) from ${url}`);
       }
       fs.mkdirSync(path.dirname(destPath), { recursive: true });
       const writeStream = fs.createWriteStream(destPath);
       await pipeline(Readable.fromWeb(res.body), writeStream);
-      if (!fs.existsSync(destPath) || fs.statSync(destPath).size < 1024) {
+      const stat = fs.existsSync(destPath) ? fs.statSync(destPath) : null;
+      if (!stat || stat.size < 64) {
         throw new Error(`Downloaded AI vocal stem is empty or corrupted: ${path.basename(destPath)}`);
+      }
+      const header = Buffer.alloc(4);
+      const fd = fs.openSync(destPath, 'r');
+      try {
+        fs.readSync(fd, header, 0, 4, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const magic = header.toString('ascii');
+      if (magic !== 'fLaC' && magic !== 'RIFF') {
+        throw new Error(`Downloaded AI vocal stem has invalid audio header (${magic}): ${path.basename(destPath)}`);
       }
       return destPath;
     } catch (err) {
       lastErr = err;
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 1500));
+      if (attempt < 4) {
+        await new Promise((r) => setTimeout(r, attempt * 1500));
+      }
     }
   }
   throw lastErr;
@@ -327,6 +408,9 @@ async function generateAiVocalsRemoteAsync(url, payload, options = {}) {
       musicalScale: payload.musicalScale,
       firstBeatSec: payload.firstBeatSec,
       genre: payload.genre,
+      presetId: payload.presetId || undefined,
+      vocalStyle: payload.vocalStyle || undefined,
+      mood: payload.mood || undefined,
       versionIndices: payload.versionIndices || [1],
       seed: payload.seed || 'clout',
       voiceConsentGranted: Boolean(payload.voiceConsentGranted),
@@ -348,29 +432,52 @@ async function generateAiVocalsRemoteAsync(url, payload, options = {}) {
   // If worker replies 409 VOICE_PROFILE_CACHE_MISS (e.g., cold container recycle), upload compact voice ref once.
   let includeAudio = !payload.voiceProfileId;
   let createRes = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  let lastCreateErr = null;
+  for (let attempt = 1; attempt <= 4; attempt++) {
     if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
-    createRes = await fetch(`${url}/v2/jobs`, {
-      method: 'POST',
-      headers: buildWorkerHeaders({ 'Content-Type': 'application/json' }),
-      body: buildCreateBody(includeAudio),
-      signal: AbortSignal.timeout(60000),
-    });
+    try {
+      createRes = await fetch(`${url}/v2/jobs`, {
+        method: 'POST',
+        headers: buildWorkerHeaders({ 'Content-Type': 'application/json' }),
+        body: buildCreateBody(includeAudio),
+        signal: AbortSignal.timeout(60000),
+      });
+      lastCreateErr = null;
+    } catch (netErr) {
+      lastCreateErr = netErr;
+      createRes = null;
+      if (attempt < 4) {
+        onProgress?.(stageName, progressBasePct, `Temporary connection drop sending job (${attempt}/4) — retrying...`);
+        await new Promise((r) => setTimeout(r, attempt * 2000));
+        continue;
+      }
+      break;
+    }
     if (createRes.status === 409 && !includeAudio) {
       includeAudio = true;
       continue;
     }
-    if (createRes.ok || ![502, 503, 504].includes(createRes.status)) break;
-    await new Promise((r) => setTimeout(r, 2500));
+    if (createRes.ok || ![429, 502, 503, 504].includes(createRes.status)) break;
+    if (attempt < 4) {
+      onProgress?.(stageName, progressBasePct, `Remote AI worker busy (HTTP ${createRes.status}) — auto-retrying (${attempt}/4)...`);
+      await new Promise((r) => setTimeout(r, attempt * 2500));
+    }
   }
 
   if (!createRes || !createRes.ok) {
-    let detail = `HTTP ${createRes?.status || 'network_error'}`;
-    try {
-      const errJson = await createRes?.json();
-      detail = errJson?.detail || errJson?.error || detail;
-    } catch {
-      // ignore
+    let detail = lastCreateErr
+      ? (lastCreateErr instanceof Error ? lastCreateErr.message : String(lastCreateErr))
+      : `HTTP ${createRes?.status || 'network_error'}`;
+    if (createRes) {
+      const rawText = (await createRes.text().catch(() => '')).trim();
+      if (rawText) {
+        try {
+          const errJson = JSON.parse(rawText);
+          detail = errJson?.detail || errJson?.error || rawText.slice(0, 260);
+        } catch {
+          detail = rawText.slice(0, 260);
+        }
+      }
     }
     throw new Error(`Remote AI Vocal Worker rejected job: ${detail}`);
   }
@@ -394,7 +501,10 @@ async function generateAiVocalsRemoteAsync(url, payload, options = {}) {
       if (shouldCancel?.()) {
         throw new Error('Generation cancelled by user.');
       }
-      await new Promise((r) => setTimeout(r, 1000));
+      const sleepMs = consecutivePollFailures > 0
+        ? Math.min(4000, 1200 + consecutivePollFailures * 350)
+        : 1000;
+      await new Promise((r) => setTimeout(r, sleepMs));
       if (shouldCancel?.()) {
         throw new Error('Generation cancelled by user.');
       }
@@ -403,22 +513,30 @@ async function generateAiVocalsRemoteAsync(url, payload, options = {}) {
       try {
         pollRes = await fetch(`${url}/v2/jobs/${encodeURIComponent(jobId)}`, {
           headers: buildWorkerHeaders(),
-          signal: AbortSignal.timeout(20000),
+          signal: AbortSignal.timeout(25000),
         });
       } catch (pollErr) {
         consecutivePollFailures += 1;
-        if (consecutivePollFailures >= 5) {
+        if (consecutivePollFailures >= 12) {
           throw new Error(`Lost connection to remote AI Vocal Worker during generation: ${pollErr?.message || 'timeout'}`);
+        }
+        if (consecutivePollFailures === 2 || consecutivePollFailures === 6) {
+          onProgress?.(
+            stageName,
+            lastForwardedPct >= 0 ? lastForwardedPct : progressBasePct,
+            `Temporary worker network blip — auto-recovering (${consecutivePollFailures}/12)...`
+          );
         }
         continue;
       }
 
       if (!pollRes.ok) {
         if ([401, 403, 404].includes(pollRes.status)) {
-          throw new Error(`Remote AI Vocal Worker poll failed (HTTP ${pollRes.status}).`);
+          const bodySnippet = (await pollRes.text().catch(() => '')).trim().slice(0, 220);
+          throw new Error(`Remote AI Vocal Worker poll failed (HTTP ${pollRes.status}${bodySnippet ? `: ${bodySnippet}` : ''}).`);
         }
         consecutivePollFailures += 1;
-        if (consecutivePollFailures >= 5) {
+        if (consecutivePollFailures >= 12) {
           throw new Error(`Remote AI Vocal Worker returned HTTP ${pollRes.status} repeatedly.`);
         }
         continue;

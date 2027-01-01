@@ -64,13 +64,14 @@ export type MusicalKey = (typeof MUSICAL_KEYS)[number];
 export type MusicalScale = 'minor' | 'major';
 
 export const VOCAL_PRESET_IDS = [
-  'heavy_autotune',
   'melodic_rap',
   'clean_studio',
   'rage_vocals',
-  'emotional_rap',
   'smooth_rnb',
+  'trap_flow',
   'aggressive_drill',
+  'heavy_autotune',
+  'emotional_rap',
   'dreamy_vocals',
   'deep_vocals',
   'radio_ready',
@@ -85,8 +86,9 @@ export type MicHardwareProfileId =
   | 'external_mic';
 
 export interface VocalFxSettings {
-  autotuneIntensity: number; // 0..100
-  retuneSpeedMs: number; // 0..120 (0 = instant robotic snap)
+  autotuneIntensity: number; // 0..100 (pitch correction strength)
+  retuneSpeedMs: number; // 0..120 (ms glide speed; lower = tighter musical snap)
+  humanize?: number; // 0..100 (preserves natural vibrato, onset scoop & expression)
   vocalEnergy?: number; // 0..100
   melodyComplexity?: number; // 0..100
   vocalClarity?: number; // 0..100
@@ -97,7 +99,7 @@ export interface VocalFxSettings {
   eqHighDb: number; // -8..8
   compression: number; // 0..100
   deEsser: number; // 0..100
-  saturation?: number; // 0..100 analog warmth / tube saturation
+  saturation?: number; // 0..100 analog warmth / controlled distortion
   reverbMix: number; // 0..100
   delayMix: number; // 0..100
   vocalDoubling: number; // 0..100
@@ -176,6 +178,8 @@ export interface SongStructureReport {
 export interface VersionDspSummary {
   autotuneIntensity: number;
   retuneSpeedMs: number;
+  humanize?: number;
+  presetApplied?: string;
   vocalEnergy?: number;
   melodyComplexity?: number;
   vocalClarity?: number;

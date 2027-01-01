@@ -250,12 +250,14 @@ function getOrCreateWallet(uid) {
       rewardedAdsDailyCap: REWARDED_AD_DAILY_CAP,
       subscriptionTier: 'free',
       unlockedPresets: [
-        'heavy_autotune',
         'melodic_rap',
         'clean_studio',
         'rage_vocals',
-        'emotional_rap',
         'smooth_rnb',
+        'trap_flow',
+        'aggressive_drill',
+        'heavy_autotune',
+        'emotional_rap',
         'radio_ready',
       ],
       unlockedStudios: ['main_booth_a', 'main_booth_b'],
@@ -679,11 +681,6 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
         });
       }
 
-      const creditRes = consumeGenerationCredit(req.user.uid);
-      if (!creditRes.ok) {
-        return res.status(402).json({ error: creditRes.error });
-      }
-
       const identity = await resolveUserIdentity(req);
       const songId = `song_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
       const jobId = `job_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
@@ -709,9 +706,21 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
         decodeBase64AudioToFile(customBeatBase64, customBeatPath);
       }
 
+      // Charge credit ONLY after worker health check and upload decoding succeed
+      const creditRes = consumeGenerationCredit(req.user.uid);
+      if (!creditRes.ok) {
+        try {
+          fs.rmSync(songDir, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup failure
+        }
+        return res.status(402).json({ error: creditRes.error });
+      }
+
       const safeFx = {
         autotuneIntensity: Math.max(0, Math.min(100, Number(fxSettings.autotuneIntensity ?? 78))),
         retuneSpeedMs: Math.max(0, Math.min(120, Number(fxSettings.retuneSpeedMs ?? 12))),
+        humanize: Math.max(0, Math.min(100, Number(fxSettings.humanize ?? 40))),
         vocalEnergy: Math.max(0, Math.min(100, Number(fxSettings.vocalEnergy ?? 72))),
         melodyComplexity: Math.max(0, Math.min(100, Number(fxSettings.melodyComplexity ?? 65))),
         vocalClarity: Math.max(0, Math.min(100, Number(fxSettings.vocalClarity ?? 76))),
@@ -781,6 +790,7 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
         stageTimings: null,
         generationParams,
         creditSource: creditRes.source,
+        creditRefunded: false,
         message: `Queued (${modeDisplay}) in Clout Records AI worker...`,
         logs: [`Voice reference & consent verified. Queued ${modeDisplay} in background studio worker...`],
         songId,
@@ -869,6 +879,8 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
           lyrics: gp.lyrics || '',
           artistHandle: gp.ownerHandle || 'artist',
           genre: gp.genre || 'Melodic rap',
+          presetId: gp.presetId || 'melodic_rap',
+          vocalStyle: gp.vocalStyle || 'Melodic Flow',
           mood: gp.mood || 'Hype & Triumphant',
           bpm: gp.bpm || 132,
           requestedKey: gp.requestedKey || 'C',
@@ -969,13 +981,26 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
       } catch (err) {
         jobRecord.ffmpegProgress = null;
         const isCancelled = Boolean(jobRecord.cancelRequested) || /cancelled by user/i.test(String(err?.message || ''));
+
+        // NEVER charge credits for failed or cancelled generations that delivered 0 playable mastered songs
+        const deliveredSongs = Number(jobRecord.completedVersions || 0);
+        if (!isRetry && deliveredSongs === 0 && !jobRecord.creditRefunded && creditRes) {
+          const w = state.wallets[jobRecord.ownerUid];
+          if (w) {
+            if (creditRes.source === 'free_daily' && w.freeDailyUsed > 0) w.freeDailyUsed -= 1;
+            else w.aiCredits += 1;
+            jobRecord.creditRefunded = true;
+            saveState();
+          }
+        }
+
         if (isCancelled) {
           jobRecord.status = 'cancelled';
           jobRecord.stage = 'cancelled';
           jobRecord.error = 'Generation cancelled by user.';
           jobRecord.message =
-            jobRecord.completedVersions > 0
-              ? `Cancelled after saving ${jobRecord.completedVersions} completed song(s) to your library.`
+            deliveredSongs > 0
+              ? `Cancelled after saving ${deliveredSongs} completed song(s) to your library.`
               : 'Generation cancelled. Your credit has been refunded.';
           pushJobLog(jobRecord, jobRecord.message);
           notifyJobUpdate(jobRecord, { forcePersist: true, forceWake: true });
@@ -985,24 +1010,12 @@ export function registerCloutRecordsRoutes(app, { requireAuth, db, createNotific
           jobRecord.stage = 'failed';
           jobRecord.error = err instanceof Error ? err.message : 'Audio generation failed.';
           const hasSavedStems = Array.isArray(jobRecord.savedVocalVersions) && jobRecord.savedVocalVersions.length > 0;
+          const refundNote = jobRecord.creditRefunded ? ' No credit was charged.' : '';
           jobRecord.message = hasSavedStems
-            ? `${jobRecord.error} (Synthesized AI vocal stems are saved — tap Retry Mastering to continue without regenerating vocals.)`
-            : jobRecord.error;
-          pushJobLog(jobRecord, `Error: ${jobRecord.error}`);
+            ? `${jobRecord.error}${refundNote} (Synthesized AI vocal stems are saved — tap Retry Mastering to continue without regenerating vocals.)`
+            : `${jobRecord.error}${refundNote}`;
+          pushJobLog(jobRecord, `Error: ${jobRecord.error}${refundNote}`);
           notifyJobUpdate(jobRecord, { forcePersist: true, forceWake: true });
-        }
-
-        // Refund credit ONLY on initial job failure when 0 songs AND 0 synthesized vocal stems were saved
-        const hasAnyProgress =
-          (jobRecord.completedVersions || 0) > 0 ||
-          (Array.isArray(jobRecord.savedVocalVersions) && jobRecord.savedVocalVersions.length > 0);
-        if (!isRetry && !hasAnyProgress && creditRes) {
-          const w = state.wallets[jobRecord.ownerUid];
-          if (w) {
-            if (creditRes.source === 'free_daily' && w.freeDailyUsed > 0) w.freeDailyUsed -= 1;
-            else w.aiCredits += 1;
-            saveState();
-          }
         }
       }
     });

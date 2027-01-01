@@ -21,7 +21,7 @@ import {
   getAiWorkerStatus,
 } from './aiVocalWorkerClient.js';
 
-const FFMPEG_BIN = ffmpegPath || 'ffmpeg';
+const FFMPEG_BIN = ffmpegPath && fs.existsSync(ffmpegPath) ? ffmpegPath : 'ffmpeg';
 
 export const FFMPEG_TIMEOUT_SEC = Math.max(
   60,
@@ -44,12 +44,33 @@ const IR_STORAGE_DIR = path.join(RECORDS_STORAGE_DIR, 'irs');
 fs.mkdirSync(RECORDS_STORAGE_DIR, { recursive: true });
 fs.mkdirSync(IR_STORAGE_DIR, { recursive: true });
 
-// Serialized FIFO lock so only ONE FFmpeg mastering/encoding process runs at a time on 512 MiB / 1 vCPU hosts
-let ffmpegQueueTail = Promise.resolve();
-function enqueueFfmpegTask(fn) {
-  const run = ffmpegQueueTail.catch(() => {}).then(fn);
-  ffmpegQueueTail = run.catch(() => {});
-  return run;
+// Priority-aware single-worker FFmpeg queue (prevents 512 MiB OOM while guaranteeing
+// foreground mastering NEVER stalls at 32% or 39% behind low-priority background FLAC archiving!)
+const ffmpegHighQueue = [];
+const ffmpegLowQueue = [];
+let ffmpegActive = false;
+
+function pumpFfmpegQueue() {
+  if (ffmpegActive) return;
+  const next = ffmpegHighQueue.shift() || ffmpegLowQueue.shift();
+  if (!next) return;
+  ffmpegActive = true;
+  Promise.resolve()
+    .then(next.fn)
+    .then(next.resolve, next.reject)
+    .finally(() => {
+      ffmpegActive = false;
+      pumpFfmpegQueue();
+    });
+}
+
+function enqueueFfmpegTask(fn, priority = 'high') {
+  return new Promise((resolve, reject) => {
+    const item = { fn, resolve, reject };
+    if (priority === 'low') ffmpegLowQueue.push(item);
+    else ffmpegHighQueue.push(item);
+    pumpFfmpegQueue();
+  });
 }
 
 const CELEBRITY_BLOCKLIST = [
@@ -334,7 +355,8 @@ function runFfmpeg(args, optionsOrTimeout = {}) {
             finish(new Error(`FFmpeg failed during ${label} (code ${code ?? signal}): ${tail.slice(0, 420)}`));
           }
         });
-      })
+      }),
+    opts.priority === 'low' ? 'low' : 'high'
   );
 }
 
@@ -344,7 +366,7 @@ function runFfmpeg(args, optionsOrTimeout = {}) {
 export async function encodeWavToLosslessFlac(wavPath, flacPath) {
   await runFfmpeg(
     ['-i', wavPath, '-c:a', 'flac', '-compression_level', '3', '-sample_fmt', 's32', '-bits_per_raw_sample', '24', flacPath],
-    { label: 'lossless FLAC archive', timeoutMs: Math.min(FFMPEG_TIMEOUT_MS, 180000) }
+    { label: 'lossless FLAC archive', timeoutMs: Math.min(FFMPEG_TIMEOUT_MS, 180000), priority: 'low' }
   );
   return flacPath;
 }
@@ -696,6 +718,7 @@ async function mixGeneratedAiVocalStems({
   workDir,
   bpm,
   genre,
+  presetId = 'melodic_rap',
   fx,
   versionVariant, // 1 | 2 | 3
   onFfmpegProgress,
@@ -703,18 +726,39 @@ async function mixGeneratedAiVocalStems({
 }) {
   const caps = getFfmpegCapabilities();
   const genreProf = getGenreProductionProfile(genre);
+  const pid = String(presetId || 'melodic_rap').toLowerCase();
 
   const vocalEnergy = Math.max(0, Math.min(100, Number(fx.vocalEnergy ?? 72)));
   const vocalClarity = Math.max(0, Math.min(100, Number(fx.vocalClarity ?? 76)));
   const harmonyIntensity = Math.max(0, Math.min(100, Number(fx.harmonyIntensity ?? fx.harmoniesMix ?? 48)));
-  const reverbSlider = Math.max(0, Math.min(100, Number(fx.reverbMix ?? 36)));
-  const delaySlider = Math.max(0, Math.min(100, Number(fx.delayMix ?? 26)));
+  const doublingSlider = Math.max(0, Math.min(100, Number(fx.vocalDoubling ?? 42)));
+  const compSlider = Math.max(0, Math.min(100, Number(fx.compression ?? 70)));
+  const reverbSlider = Math.max(0, Math.min(100, Number(fx.reverbMix ?? 32)));
+  const delaySlider = Math.max(0, Math.min(100, Number(fx.delayMix ?? 24)));
+  const stereoWidthSlider = Math.max(0, Math.min(100, Number(fx.stereoWidth ?? 62)));
+  const satSlider = fx.saturation != null ? Math.max(0, Math.min(100, Number(fx.saturation))) : null;
+
+  const isCleanStudio = pid === 'clean_studio';
+  const isRage = pid === 'rage_vocals';
+  const isDrill = pid === 'aggressive_drill';
+  const isRnb = pid === 'smooth_rnb';
+  const isTrap = pid === 'trap_flow';
 
   const irPreset =
-    versionVariant === 2 ? 'hall_atmospheric' : versionVariant === 3 ? 'room_punchy' : genreProf.reverbPreset;
+    isCleanStudio || isDrill
+      ? 'room_punchy'
+      : isRnb || versionVariant === 2
+        ? 'hall_atmospheric'
+        : versionVariant === 3 || isTrap
+          ? 'room_punchy'
+          : genreProf.reverbPreset;
   const irPath = ensureReverbImpulseWav(IR_STORAGE_DIR, irPreset, SAMPLE_RATE);
 
-  // Version-specific studio mixing personality (clean separation without mud or over-processing)
+  // Balanced, preset-aware studio send levels (avoids artificial underwater reverb/delay wash)
+  const baseRev = (reverbSlider / 100) * (isCleanStudio ? 0.24 : isDrill ? 0.22 : isRnb ? 0.44 : 0.36);
+  const baseDel = (delaySlider / 100) * (isCleanStudio ? 0.16 : isDrill ? 0.20 : 0.30);
+  const widthFactor = 0.96 + (stereoWidthSlider / 100) * 0.42;
+
   let reverbWet;
   let delayWet;
   let stereoSide;
@@ -723,57 +767,70 @@ async function mixGeneratedAiVocalStems({
   let adlibGain;
 
   if (versionVariant === 1) {
-    reverbWet = Math.max(0.14, Math.min(0.46, (reverbSlider / 100) * 0.52 + 0.12));
-    delayWet = Math.max(0.10, Math.min(0.34, (delaySlider / 100) * 0.45 + 0.08));
-    stereoSide = 1.16;
-    harmGain = Math.max(0.12, (harmonyIntensity / 100) * 0.40);
-    dblGain = Math.max(0.14, (harmonyIntensity / 100) * 0.34);
-    adlibGain = 0.46;
+    reverbWet = Math.max(0.06, Math.min(0.38, baseRev));
+    delayWet = Math.max(0.04, Math.min(0.28, baseDel));
+    stereoSide = Number(Math.min(1.36, widthFactor).toFixed(2));
+    harmGain = isCleanStudio ? Math.min(0.18, (harmonyIntensity / 100) * 0.25) : Math.max(0.08, (harmonyIntensity / 100) * (isRnb ? 0.52 : 0.36));
+    dblGain = isCleanStudio ? Math.min(0.14, (doublingSlider / 100) * 0.22) : Math.max(0.08, (doublingSlider / 100) * (isRage ? 0.58 : 0.40));
+    adlibGain = isCleanStudio ? 0.22 : isTrap || isDrill || isRage ? 0.56 : 0.44;
   } else if (versionVariant === 2) {
-    reverbWet = Math.max(0.42, Math.min(0.78, (reverbSlider / 100) * 0.48 + 0.36));
-    delayWet = Math.max(0.28, Math.min(0.54, (delaySlider / 100) * 0.48 + 0.22));
-    stereoSide = 1.48;
-    harmGain = Math.max(0.38, (harmonyIntensity / 100) * 0.64 + 0.18);
-    dblGain = Math.max(0.16, (harmonyIntensity / 100) * 0.34);
-    adlibGain = 0.60;
+    reverbWet = Math.max(0.22, Math.min(0.54, baseRev + 0.16));
+    delayWet = Math.max(0.14, Math.min(0.38, baseDel + 0.10));
+    stereoSide = Number(Math.min(1.48, widthFactor + 0.14).toFixed(2));
+    harmGain = Math.max(0.24, (harmonyIntensity / 100) * 0.58 + 0.12);
+    dblGain = Math.max(0.12, (doublingSlider / 100) * 0.34);
+    adlibGain = 0.54;
   } else {
-    reverbWet = Math.max(0.12, Math.min(0.32, (reverbSlider / 100) * 0.34 + 0.08));
-    delayWet = Math.max(0.18, Math.min(0.40, (delaySlider / 100) * 0.46 + 0.14));
-    stereoSide = 1.36;
-    harmGain = Math.max(0.22, (harmonyIntensity / 100) * 0.44 + 0.12);
-    dblGain = Math.max(0.44, (harmonyIntensity / 100) * 0.52 + 0.24);
-    adlibGain = 0.66;
+    reverbWet = Math.max(0.08, Math.min(0.28, baseRev * 0.85));
+    delayWet = Math.max(0.10, Math.min(0.32, baseDel + 0.06));
+    stereoSide = Number(Math.min(1.44, widthFactor + 0.08).toFixed(2));
+    harmGain = Math.max(0.14, (harmonyIntensity / 100) * 0.40 + 0.08);
+    dblGain = Math.max(0.32, (doublingSlider / 100) * 0.54 + 0.14);
+    adlibGain = 0.62;
   }
 
   const eqLow = Number(fx.eqLowDb ?? 0);
   const eqMid = Number(fx.eqMidDb ?? 0);
   const eqHigh = Number(fx.eqHighDb ?? 0);
-  const clarityShift = ((vocalClarity - 50) / 50) * 2.4; // -2.4dB..+2.4dB transparent presence & air
-  const energyCompExtra = ((vocalEnergy - 50) / 50) * 1.5;
+  const clarityShift = ((vocalClarity - 50) / 50) * 1.8; // gentle, non-piercing presence trim
+  const compExtra = ((compSlider - 65) / 35) * 2.0 + ((vocalEnergy - 50) / 50) * 1.0;
 
-  const mudCut = Math.max(-4.5, Math.min(2.0, genreProf.mudCutDb * 0.8 + eqLow * 0.35)).toFixed(1);
-  const presenceDb = Math.max(-3.0, Math.min(5.5, genreProf.presenceDb * 0.65 + eqMid * 0.4 + clarityShift + (versionVariant === 3 ? 1.0 : 0))).toFixed(1);
-  const airDb = Math.max(-2.5, Math.min(5.5, genreProf.airDb * 0.65 + eqHigh * 0.4 + clarityShift * 0.9 + (versionVariant === 2 ? -0.3 : 0.6))).toFixed(1);
+  const mudCut = Math.max(-4.2, Math.min(1.5, genreProf.mudCutDb * 0.72 + eqLow * 0.35)).toFixed(1);
+  const presenceDb = Math.max(-2.5, Math.min(3.8, genreProf.presenceDb * 0.52 + eqMid * 0.35 + clarityShift + (isDrill || isRage ? 0.8 : 0))).toFixed(1);
+  const airDb = Math.max(-2.0, Math.min(3.6, genreProf.airDb * 0.48 + eqHigh * 0.35 + clarityShift * 0.65)).toFixed(1);
 
-  // Single musical vocal compressor (prevents pumping/muffling from stacked compressors)
-  const compThresh = Math.max(-23, Math.min(-14, (genreProf.compThresholdDb + 2.5) - (versionVariant === 3 ? 1.5 : 0) - energyCompExtra)).toFixed(1);
-  const compRatio = Math.max(2.2, Math.min(4.2, genreProf.compRatio * 0.65 * (versionVariant === 3 ? 1.12 : 1.0))).toFixed(1);
-  const deessI = Math.max(0.15, Math.min(0.65, ((fx.deEsser ?? 58) / 100) * 0.45 + genreProf.deessIntensity * 0.35)).toFixed(2);
+  // Dual-stage transparent studio compression:
+  // Stage A: fast peak-taming (catches consonants/plosives cleanly)
+  // Stage B: gentle optical smoothing (keeps vocal upfront & consistent without pumping)
+  const fastThresh = Math.max(-20, Math.min(-12, -15.5 - compExtra * 0.5)).toFixed(1);
+  const optoThresh = Math.max(-24, Math.min(-15, -19.0 - compExtra * 0.6)).toFixed(1);
+  const optoRatio = Math.max(1.8, Math.min(3.2, 2.0 + (compSlider / 100) * 0.9)).toFixed(1);
+  const deessI = Math.max(0.18, Math.min(0.68, ((fx.deEsser ?? 58) / 100) * 0.48 + genreProf.deessIntensity * 0.32)).toFixed(2);
 
-  // Note: AI-synthesized vocals have zero mic room noise, so we omit `afftdn` to preserve crisp vocal air & harmonics!
+  // Surgical, musical vocal strip:
+  // 1) Clean 82-98 Hz HPF + 16.5 kHz ultrasonic cleanup
+  // 2) Mud control (250-290 Hz) + anti-boxiness cut (520 Hz)
+  // 3) Surgical metallic/nasal de-harshness notches (2650 Hz & 4650 Hz)
+  // 4) Smooth presence lift (3500 Hz) + airy shelf (9200 Hz)
+  // 5) Dual-stage compression (fast peak + optical leveler) + precision de-esser
   const leadStrip = [
-    `highpass=f=${Math.max(75, Math.min(105, genreProf.highpassHz))}`,
+    `highpass=f=${Math.max(78, Math.min(102, genreProf.highpassHz))}`,
+    `lowpass=f=16500`,
     `equalizer=f=${genreProf.mudCutFreq}:width_type=q:w=1.2:g=${mudCut}`,
-    `equalizer=f=520:width_type=q:w=1.5:g=-1.0`,
-    `equalizer=f=${genreProf.presenceFreq}:width_type=q:w=1.2:g=${presenceDb}`,
-    `treble=g=${airDb}:f=${genreProf.airFreq}`,
-    `acompressor=threshold=${compThresh}dB:ratio=${compRatio}:attack=8:release=85:knee=5:makeup=1.3`,
-    `deesser=i=${deessI}:m=0.5:f=0.55:s=o`,
+    `equalizer=f=520:width_type=q:w=1.6:g=-1.2`,
+    `equalizer=f=2650:width_type=q:w=2.2:g=-1.5`,
+    `equalizer=f=4650:width_type=q:w=2.4:g=-0.9`,
+    `equalizer=f=3500:width_type=q:w=1.2:g=${presenceDb}`,
+    `treble=g=${airDb}:f=9200`,
+    `acompressor=threshold=${fastThresh}dB:ratio=2.4:attack=5:release=55:knee=4:makeup=1.1`,
+    `acompressor=threshold=${optoThresh}dB:ratio=${optoRatio}:attack=18:release=135:knee=6:makeup=1.35`,
+    `deesser=i=${deessI}:m=0.52:f=0.58:s=o`,
   ];
 
-  // Subtle warm harmonic saturation only on Version 3 or very high Vocal Energy (never clips/distorts)
-  if (versionVariant === 3 || vocalEnergy >= 82) {
-    const satThresh = versionVariant === 3 ? '0.88' : '0.92';
+  // Controlled preset-aware analog/harmonic saturation (Rage = aggressive drive; Drill/Trap = crisp punch; Studio Clean = none)
+  const satAmount = satSlider != null ? satSlider / 100 : isRage ? 0.68 : isDrill ? 0.42 : isTrap ? 0.30 : isCleanStudio ? 0.0 : 0.14;
+  if (satAmount >= 0.22 || versionVariant === 3) {
+    const satThresh = isRage ? '0.74' : isDrill || versionVariant === 3 ? '0.84' : '0.90';
     leadStrip.push(`asoftclip=type=tanh:threshold=${satThresh}`);
   }
 
@@ -783,23 +840,28 @@ async function mixGeneratedAiVocalStems({
     leadStrip.push(`rubberband=pitch=${Math.pow(2, shiftSemi / 12).toFixed(4)}:formant=preserved`);
   }
 
-  const delaySubdiv = versionVariant === 2 ? 'dotted_eighth' : versionVariant === 3 ? 'eighth' : genreProf.delaySubdivision;
+  const delaySubdiv = versionVariant === 2 || isRnb ? 'dotted_eighth' : isTrap ? 'quarter' : genreProf.delaySubdivision;
   const { leftMs, rightMs } = computeDelayTimesMs(bpm, delaySubdiv);
   const dL = Math.max(85, Math.min(720, leftMs));
   const dR = Math.max(120, Math.min(920, rightMs));
-  const dFeedback = versionVariant === 2 ? 0.42 : versionVariant === 3 ? 0.26 : 0.22;
+  const dFeedback = versionVariant === 2 ? 0.36 : isCleanStudio || isDrill ? 0.14 : 0.22;
 
   // Build clean, strictly bounded 48 kHz 24-bit multi-stem studio mixgraph:
   // [0:a]=AI Lead, [1:a]=Reverb IR, [2:a]=AI Harmonies, [3:a]=AI Doubles, [4:a]=AI Ad-Libs
-  const tailPadSec = versionVariant === 2 ? 2.2 : versionVariant === 1 ? 1.3 : 1.0;
+  const tailPadSec = versionVariant === 2 ? 1.8 : versionVariant === 1 ? 1.2 : 0.95;
   const rawVocalDurSec = Math.max(4, Number(aiVersionResult.durationSec) || 12);
   const boundedVocalDurSec = Number((rawVocalDurSec + tailPadSec).toFixed(3));
 
+  // Parallel Aphex-style 48 kHz studio air exciter restores silky 7.5-15 kHz harmonic sheen
+  // cleanly on top of 22.05 kHz-originated neural voice conversion without boosting harsh mid buzz!
+  const airExciterGain = isCleanStudio ? '0.11' : isRage ? '0.18' : '0.14';
   const fcParts = [
-    `[0:a]aresample=${SAMPLE_RATE},${leadStrip.join(',')},pan=stereo|c0=c0|c1=c0[lead_clean]`,
-    `[2:a]aresample=${SAMPLE_RATE},highpass=f=220,lowpass=f=8400,acompressor=threshold=-20dB:ratio=3.0:attack=10:release=100,volume=${harmGain.toFixed(2)}[harm_clean]`,
-    `[3:a]aresample=${SAMPLE_RATE},highpass=f=190,lowpass=f=9200,acompressor=threshold=-20dB:ratio=3.2:attack=8:release=85,volume=${dblGain.toFixed(2)}[dbl_clean]`,
-    `[4:a]aresample=${SAMPLE_RATE},highpass=f=300,lowpass=f=7200,acompressor=threshold=-20dB:ratio=3.0:attack=8:release=90,volume=${adlibGain.toFixed(2)}[adlib_clean]`,
+    `[0:a]aresample=${SAMPLE_RATE},${leadStrip.join(',')},asplit=2[lead_main][lead_exc_in]`,
+    `[lead_exc_in]highpass=f=3600,lowpass=f=7200,volume=1.6,asoftclip=type=tanh:threshold=0.55,highpass=f=7400,lowpass=f=15200,volume=${airExciterGain}[lead_air]`,
+    `[lead_main][lead_air]amix=inputs=2:normalize=0:duration=first,pan=stereo|c0=c0|c1=c0[lead_clean]`,
+    `[2:a]aresample=${SAMPLE_RATE},highpass=f=240,lowpass=f=7800,equalizer=f=2700:width_type=q:w=1.8:g=-1.8,acompressor=threshold=-20dB:ratio=2.8:attack=10:release=110,volume=${harmGain.toFixed(2)}[harm_clean]`,
+    `[3:a]aresample=${SAMPLE_RATE},highpass=f=200,lowpass=f=8800,equalizer=f=2650:width_type=q:w=2.0:g=-1.4,acompressor=threshold=-20dB:ratio=3.0:attack=8:release=90,volume=${dblGain.toFixed(2)}[dbl_clean]`,
+    `[4:a]aresample=${SAMPLE_RATE},highpass=f=320,lowpass=f=6800,acompressor=threshold=-20dB:ratio=3.0:attack=8:release=90,volume=${adlibGain.toFixed(2)}[adlib_clean]`,
   ];
 
   const mixInputs = ['[lead_clean]', '[harm_clean]', '[dbl_clean]', '[adlib_clean]'];
@@ -811,24 +873,24 @@ async function mixGeneratedAiVocalStems({
     `asplit=3[dry_bus][rev_in][del_in]`
   );
 
-  // Genuine 48 kHz Studio Convolution Reverb Send (fast ~100ms, low RAM, highpassed to prevent vocal mud)
+  // Genuine 48 kHz Studio Convolution Reverb Send (high-passed & de-harshed so reverb stays silky)
   if (caps.convolutionReverbSupported) {
-    const revLp = versionVariant === 2 ? 7800 : versionVariant === 3 ? 5400 : 6800;
-    const revBusGain = (versionVariant === 2 ? reverbWet * 1.15 : versionVariant === 3 ? reverbWet * 0.58 : reverbWet * 0.82).toFixed(2);
+    const revLp = versionVariant === 2 || isRnb ? 6800 : isDrill ? 4600 : 5800;
+    const revBusGain = (versionVariant === 2 ? reverbWet * 0.95 : versionVariant === 3 ? reverbWet * 0.55 : reverbWet * 0.78).toFixed(2);
     fcParts.push(
-      `[rev_in]highpass=f=260,lowpass=f=${revLp}[rev_eq];` +
-      `[rev_eq][1:a]afir=dry=0:wet=10:irnorm=-1,volume=${revBusGain},atrim=0:${boundedVocalDurSec},asetpts=PTS-STARTPTS[rev_wet]`
+      `[rev_in]highpass=f=300,lowpass=f=${revLp}[rev_eq];` +
+      `[rev_eq][1:a]afir=dry=0:wet=10,volume=${revBusGain},atrim=0:${boundedVocalDurSec},asetpts=PTS-STARTPTS[rev_wet]`
     );
   } else {
     fcParts.push(
-      `[rev_in]highpass=f=260,lowpass=f=6500,aecho=0.8:0.85:45|95|170:0.38|0.30|0.22,volume=${reverbWet.toFixed(2)},atrim=0:${boundedVocalDurSec},asetpts=PTS-STARTPTS[rev_wet]`
+      `[rev_in]highpass=f=300,lowpass=f=5800,aecho=0.8:0.85:45|95|170:0.34|0.26|0.18,volume=${reverbWet.toFixed(2)},atrim=0:${boundedVocalDurSec},asetpts=PTS-STARTPTS[rev_wet]`
     );
   }
 
-  // Pure-Wet BPM-Synced Stereo Ping-Pong Delay Send (bounded cleanly)
-  const delayBusGain = (versionVariant === 2 ? delayWet * 0.82 : versionVariant === 3 ? delayWet * 0.55 : delayWet * 0.45).toFixed(2);
+  // Pure-Wet BPM-Synced Stereo Ping-Pong Delay Send (band-limited so echoes stay behind lead vocals)
+  const delayBusGain = (versionVariant === 2 ? delayWet * 0.72 : versionVariant === 3 ? delayWet * 0.48 : delayWet * 0.40).toFixed(2);
   fcParts.push(
-    `[del_in]highpass=f=360,lowpass=f=4400,asplit=2[dl_src][dr_src];` +
+    `[del_in]highpass=f=420,lowpass=f=3800,asplit=2[dl_src][dr_src];` +
     `[dl_src]adelay=${dL}|${dL},aecho=0.9:0.78:${dL * 2}:${dFeedback.toFixed(2)},pan=stereo|c0=c0|c1=0.22*c0,atrim=0:${boundedVocalDurSec},asetpts=PTS-STARTPTS[del_l];` +
     `[dr_src]adelay=${dR}|${dR},aecho=0.9:0.78:${dR * 2}:${dFeedback.toFixed(2)},pan=stereo|c0=0.22*c1|c1=c1,atrim=0:${boundedVocalDurSec},asetpts=PTS-STARTPTS[del_r];` +
     `[del_l][del_r]amix=inputs=2:normalize=0:duration=first,volume=${delayBusGain}[del_wet]`
@@ -867,18 +929,22 @@ async function mixGeneratedAiVocalStems({
   return {
     vocalWavPath: mixedVocalPath,
     dspSummary: {
-      autotuneIntensity: Number(fx.autotuneIntensity ?? 78),
-      retuneSpeedMs: Number(fx.retuneSpeedMs ?? 12),
+      autotuneIntensity: Number(aiVersionResult.autotuneApplied?.strength ?? fx.autotuneIntensity ?? 78),
+      retuneSpeedMs: Number(aiVersionResult.autotuneApplied?.retuneSpeedMs ?? fx.retuneSpeedMs ?? 12),
+      humanize: Number(aiVersionResult.autotuneApplied?.humanize ?? fx.humanize ?? 40),
+      meanPitchCorrectionCents: Number(aiVersionResult.meanPitchCorrectionCents ?? 0),
       vocalEnergy,
       melodyComplexity: Number(fx.melodyComplexity ?? 65),
       vocalClarity,
       harmonyIntensity,
+      saturation: Math.round(satAmount * 100),
       reverbPreset: irPreset,
       reverbWet: Number(reverbWet.toFixed(2)),
       delayMs: `${dL}/${dR}ms`,
       delayWet: Number(delayWet.toFixed(2)),
       stereoSideLevel: stereoSide,
       genreProfile: genreProf.label,
+      presetApplied: aiVersionResult.presetLabel || pid,
       flowStyle: aiVersionResult.flowStyle,
       melodySample: aiVersionResult.melodySample,
       linesPerformed: aiVersionResult.linesPerformed,
@@ -993,7 +1059,7 @@ async function prepareCustomBeatForVersion({
           '-filter_complex',
           `[0:a]atrim=0:${safeDurStr},asetpts=PTS-STARTPTS,highpass=f=32,lowpass=f=14500,equalizer=f=2600:width_type=q:w=1.0:g=-2.6,asplit=2[b_dry][b_rev_in];` +
           `[b_rev_in]highpass=f=320,lowpass=f=5600[b_rev_eq];` +
-          `[b_rev_eq][2:a]afir=dry=0:wet=10:irnorm=-1,volume=0.28,atrim=0:${safeDurStr},asetpts=PTS-STARTPTS[b_rev];` +
+          `[b_rev_eq][2:a]afir=dry=0:wet=10,volume=0.28,atrim=0:${safeDurStr},asetpts=PTS-STARTPTS[b_rev];` +
           `[1:a]atrim=0:${safeDurStr},asetpts=PTS-STARTPTS,highpass=f=160,lowpass=f=4500,volume=0.38[pad];` +
           `[b_dry][b_rev][pad]amix=inputs=3:normalize=0:duration=first,stereotools=mlev=0.96:slev=1.28,afade=t=out:st=${fadeOutStart}:d=1.4,alimiter=limit=0.92:attack=5:release=60:level=disabled[out]`,
           '-map', '[out]',
@@ -1495,12 +1561,15 @@ export async function saveSynthesizedVersionCheckpoint(songId, versionIndex, aiV
     durationSec: Number(aiVer.durationSec || 12),
     sampleRate: Number(aiVer.sampleRate || SAMPLE_RATE),
     bitDepth: Number(aiVer.bitDepth || 24),
+    presetLabel: aiVer.presetLabel || '',
+    autotuneApplied: aiVer.autotuneApplied || undefined,
+    meanPitchCorrectionCents: Number(aiVer.meanPitchCorrectionCents || 0),
     flowStyle: aiVer.flowStyle || '',
     baseVoiceSelected: aiVer.baseVoiceSelected || '',
     melodySample: Array.isArray(aiVer.melodySample) ? aiVer.melodySample : [],
     linesPerformed: Number(aiVer.linesPerformed || 0),
     sections: Array.isArray(aiVer.sections) ? aiVer.sections : [],
-    modelStack: aiVer.modelStack || 'Kokoro-82M + OpenVoice v2 + PyWORLD 48kHz',
+    modelStack: aiVer.modelStack || 'Kokoro-82M + OpenVoice v2 FP32 + Formant-Preserving TD-PSOLA Auto-Tune',
     stemFormats: {
       lead: stemFiles.lead.ext,
       harmonies: stemFiles.harmonies.ext,
@@ -1670,6 +1739,7 @@ export async function masterGeneratedAiVersion({
   title,
   artistHandle,
   genre,
+  presetId = 'melodic_rap',
   mood,
   bpm,
   musicalKey,
@@ -1704,12 +1774,13 @@ export async function masterGeneratedAiVersion({
   };
 
   // 1. Mix the brand-new AI vocal stems (lead + harmonies + doubles + ad-libs) through 48kHz studio bus
-  emitMasterStep(0, 28, `${songTag} — mixing vocal bus (EQ, compression, IR reverb & delay)`)({ percent: 0 });
+  emitMasterStep(0, 28, `${songTag} — mixing vocal bus (EQ, dual-stage comp, air exciter, IR reverb & delay)`)({ percent: 0 });
   const { vocalWavPath, dspSummary } = await mixGeneratedAiVocalStems({
     aiVersionResult,
     workDir: vDir,
     bpm,
     genre,
+    presetId,
     fx,
     versionVariant: versionIndex,
     onFfmpegProgress: emitMasterStep(0, 28, `${songTag} — mixing vocal bus`),
@@ -1984,6 +2055,8 @@ export async function runFullSongGenerationPipeline({
   lyrics = '',
   artistHandle,
   genre,
+  presetId = 'melodic_rap',
+  vocalStyle = 'Melodic Flow',
   mood,
   bpm,
   requestedKey,
@@ -2053,7 +2126,7 @@ export async function runFullSongGenerationPipeline({
 
   if (needsAnyAiSynthesis) {
     const tWake = Date.now();
-    onProgress?.('analyzing_vocals', 8, 'Connecting to AI Vocal Worker (Kokoro-82M INT8 ONNX + OpenVoice v2 + PyWORLD)...');
+    onProgress?.('analyzing_vocals', 8, 'Connecting to AI Vocal Worker (Kokoro-82M ONNX + OpenVoice v2 FP32 + TD-PSOLA)...');
     await ensureAiVocalWorkerReady({ onProgress, waitForColdStart: true });
     stageTimings.workerWakeMs = Date.now() - tWake;
     if (shouldCancel?.()) throw new Error('Generation cancelled by user.');
@@ -2065,18 +2138,49 @@ export async function runFullSongGenerationPipeline({
     await persistence.restoreAudioBlob(songId, 'voice_reference.wav', savedVoiceRefPath, decodeLosslessFlacToWav);
   }
   if (!fs.existsSync(savedVoiceRefPath) && vocalFilePath && fs.existsSync(vocalFilePath)) {
-    onProgress?.('analyzing_vocals', 11, 'Preparing voice reference & analyzing instrumental BPM and key...');
-    await runFfmpeg(
-      [
-        '-i', vocalFilePath,
-        '-t', '30',
-        '-ac', '1',
-        '-ar', '22050',
-        '-c:a', 'pcm_s24le',
-        savedVoiceRefPath,
-      ],
-      { label: 'decode voice reference', shouldCancel }
-    );
+    onProgress?.('analyzing_vocals', 11, 'Cleaning voice reference & analyzing instrumental BPM and key...');
+    const applyVoiceRefDenoise = Number(fx?.noiseReduction ?? 64) >= 25;
+    if (applyVoiceRefDenoise) {
+      try {
+        await runFfmpeg(
+          [
+            '-i', vocalFilePath,
+            '-t', '30',
+            '-ac', '1',
+            '-ar', '22050',
+            '-af', 'highpass=f=75,afftdn=nf=-28:tn=1',
+            '-c:a', 'pcm_s24le',
+            savedVoiceRefPath,
+          ],
+          { label: 'decode & denoise voice reference', shouldCancel }
+        );
+      } catch {
+        // Fallback cleanly if FFmpeg build omits afftdn or input is unusual
+        await runFfmpeg(
+          [
+            '-i', vocalFilePath,
+            '-t', '30',
+            '-ac', '1',
+            '-ar', '22050',
+            '-c:a', 'pcm_s24le',
+            savedVoiceRefPath,
+          ],
+          { label: 'decode voice reference', shouldCancel }
+        );
+      }
+    } else {
+      await runFfmpeg(
+        [
+          '-i', vocalFilePath,
+          '-t', '30',
+          '-ac', '1',
+          '-ar', '22050',
+          '-c:a', 'pcm_s24le',
+          savedVoiceRefPath,
+        ],
+        { label: 'decode voice reference', shouldCancel }
+      );
+    }
   }
 
   if (needsAnyAiSynthesis && !fs.existsSync(savedVoiceRefPath)) {
@@ -2308,6 +2412,9 @@ export async function runFullSongGenerationPipeline({
           musicalScale,
           firstBeatSec,
           genre,
+          presetId,
+          vocalStyle,
+          mood,
           versionIndices: [plan.vIdx],
           outputDir: songDir,
           seed: `${songId}-${title}`,
@@ -2315,11 +2422,17 @@ export async function runFullSongGenerationPipeline({
           maxDurationSec,
           generationMode: safeMode,
           controls: {
+            presetId,
+            vocalStyle,
             autotuneIntensity: fx.autotuneIntensity ?? 78,
+            retuneSpeedMs: fx.retuneSpeedMs ?? 12,
+            humanize: fx.humanize ?? 40,
             vocalEnergy: fx.vocalEnergy ?? 72,
             melodyComplexity: fx.melodyComplexity ?? 65,
             vocalClarity: fx.vocalClarity ?? 76,
             harmonyIntensity: fx.harmonyIntensity ?? fx.harmoniesMix ?? 48,
+            vocalDoubling: fx.vocalDoubling ?? 42,
+            saturation: fx.saturation,
           },
         },
         {
@@ -2407,6 +2520,7 @@ export async function runFullSongGenerationPipeline({
       title,
       artistHandle,
       genre,
+      presetId,
       mood,
       bpm: resolvedBpm,
       musicalKey,
@@ -2527,16 +2641,25 @@ export async function regenerateSingleVersion({ song, versionIndex, seedOffset, 
     musicalScale: song.musicalScale,
     firstBeatSec: song.instrumentalAnalysis?.firstBeatSec || 0,
     genre: song.genre,
+    presetId: song.presetId || 'melodic_rap',
+    vocalStyle: song.vocalStyle || 'Melodic Flow',
+    mood: song.mood || 'Hype & Triumphant',
     versionIndices: [versionIndex],
     outputDir: songDir,
     seed: `${song.id}-regen-${seedOffset}`,
     voiceConsentGranted: true,
     controls: {
+      presetId: song.presetId || 'melodic_rap',
+      vocalStyle: song.vocalStyle || 'Melodic Flow',
       autotuneIntensity: song.fxSettings?.autotuneIntensity ?? 78,
+      retuneSpeedMs: song.fxSettings?.retuneSpeedMs ?? 12,
+      humanize: song.fxSettings?.humanize ?? 40,
       vocalEnergy: song.fxSettings?.vocalEnergy ?? 72,
       melodyComplexity: song.fxSettings?.melodyComplexity ?? 65,
       vocalClarity: song.fxSettings?.vocalClarity ?? 76,
       harmonyIntensity: song.fxSettings?.harmonyIntensity ?? song.fxSettings?.harmoniesMix ?? 48,
+      vocalDoubling: song.fxSettings?.vocalDoubling ?? 42,
+      saturation: song.fxSettings?.saturation,
     },
   });
 
@@ -2550,6 +2673,7 @@ export async function regenerateSingleVersion({ song, versionIndex, seedOffset, 
     title: song.title,
     artistHandle: song.ownerHandle,
     genre: song.genre,
+    presetId: song.presetId || 'melodic_rap',
     mood: song.mood,
     bpm: song.bpm,
     musicalKey: song.musicalKey,

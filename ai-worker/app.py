@@ -36,9 +36,10 @@ os.environ.setdefault("CLOUT_AI_MODELS_DIR", str(WORKER_DIR / "models"))
 os.environ.setdefault("CLOUT_AI_FORCE_CPU", "1")
 
 # Ensure open-source model weights are downloaded before initializing FastAPI engine
-from download_models import main as download_models_main
+from download_models import download_all, prewarm_base_speaker_embeddings
 
-download_models_main()
+download_all()
+prewarm_base_speaker_embeddings()
 
 import gradio as gr
 import server as worker_server

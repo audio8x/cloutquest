@@ -712,8 +712,10 @@ export function detectInstrumentalKey(mono, sr = SAMPLE_RATE) {
   const re = new Float64Array(fftSize);
   const im = new Float64Array(fftSize);
   const chroma = new Float64Array(12);
+  const bassChroma = new Float64Array(12);
 
-  const minBin = Math.max(2, Math.floor((65 * fftSize) / sr));
+  // Include 42Hz..135Hz (808/bass root) + 135Hz..2200Hz (chords/melody)
+  const minBin = Math.max(2, Math.floor((42 * fftSize) / sr));
   const maxBin = Math.min(fftSize / 2 - 2, Math.ceil((2200 * fftSize) / sr));
 
   for (let start = 0; start + fftSize <= maxSamples; start += hop) {
@@ -735,11 +737,16 @@ export function detectInstrumentalKey(mono, sr = SAMPLE_RATE) {
       const midi = 69 + 12 * Math.log2(freq / 440);
       const nearest = Math.round(midi);
       const dist = Math.abs(midi - nearest);
-      if (dist > 0.36) continue; // emphasize clean tonal harmonic peaks
+      if (dist > 0.34) continue; // emphasize clean tonal harmonic peaks
       const pc = ((nearest % 12) + 12) % 12;
-      // Weight mid-bass/chord register (110Hz..900Hz) slightly stronger than high overtones
-      const regWeight = freq < 900 ? 1.25 : 0.75;
-      chroma[pc] += Math.sqrt(magSq) * (1 - dist) * regWeight;
+      const mag = Math.sqrt(magSq) * (1 - dist);
+      if (freq < 135) {
+        bassChroma[pc] += mag;
+        chroma[pc] += mag * 0.65;
+      } else {
+        const regWeight = freq < 900 ? 1.3 : 0.72;
+        chroma[pc] += mag * regWeight;
+      }
     }
   }
 
@@ -748,34 +755,38 @@ export function detectInstrumentalKey(mono, sr = SAMPLE_RATE) {
     return { key: 'C', scale: 'minor', confidence: 0.45, chroma: Array(12).fill(0) };
   }
 
+  const bassTotal = bassChroma.reduce((a, b) => a + b, 0);
+  const normBass = bassTotal > 1e-9 ? Array.from(bassChroma, (v) => v / bassTotal) : Array(12).fill(0);
   const normChroma = Array.from(chroma, (v) => v / total);
   let bestKey = 'C';
   let bestScale = 'minor';
-  let bestCorr = -Infinity;
-  let secondCorr = -Infinity;
+  let bestScore = -Infinity;
+  let secondScore = -Infinity;
 
   for (let root = 0; root < 12; root++) {
     const rotated = Array.from({ length: 12 }, (_, i) => normChroma[(root + i) % 12]);
     const majCorr = pearsonCorrelation(rotated, MAJOR_PROFILE);
     const minCorr = pearsonCorrelation(rotated, MINOR_PROFILE);
+    // Bass tonic & fifth confirmation strongly resolves relative major/minor ambiguity on modern beats
+    const bassTonicBoost = normBass[root] * 0.16 + normBass[(root + 7) % 12] * 0.06;
 
     for (const [sc, c] of [
-      ['major', majCorr],
-      ['minor', minCorr],
+      ['major', majCorr + bassTonicBoost],
+      ['minor', minCorr + bassTonicBoost],
     ]) {
-      if (c > bestCorr) {
-        secondCorr = bestCorr;
-        bestCorr = c;
+      if (c > bestScore) {
+        secondScore = bestScore;
+        bestScore = c;
         bestKey = NOTE_NAMES[root];
         bestScale = sc;
-      } else if (c > secondCorr) {
-        secondCorr = c;
+      } else if (c > secondScore) {
+        secondScore = c;
       }
     }
   }
 
-  const margin = Math.max(0, bestCorr - secondCorr);
-  const confidence = Number(Math.max(0.42, Math.min(0.98, 0.48 + bestCorr * 0.42 + margin * 0.5)).toFixed(2));
+  const margin = Math.max(0, bestScore - secondScore);
+  const confidence = Number(Math.max(0.45, Math.min(0.98, 0.48 + bestScore * 0.4 + margin * 0.5)).toFixed(2));
   return {
     key: bestKey,
     scale: bestScale,
@@ -1289,15 +1300,15 @@ function writeStereoWavLocal(outPath, left, right, sr = SAMPLE_RATE) {
  */
 export function ensureReverbImpulseWav(irDir, presetName = 'plate_clean', sr = SAMPLE_RATE) {
   fs.mkdirSync(irDir, { recursive: true });
-  const filePath = path.join(irDir, `ir_${presetName}_48k.wav`);
+  const filePath = path.join(irDir, `ir_${presetName}_48k_v2.wav`);
   if (fs.existsSync(filePath) && fs.statSync(filePath).size > 20000) {
     return filePath;
   }
 
   const specs = {
-    plate_clean: { seconds: 1.45, rt60: 1.35, preDelayMs: 18, dampAlpha: 0.32, seed: 104729, earlyGain: 0.72 },
-    hall_atmospheric: { seconds: 3.1, rt60: 2.85, preDelayMs: 32, dampAlpha: 0.24, seed: 224737, earlyGain: 0.65 },
-    room_punchy: { seconds: 0.9, rt60: 0.82, preDelayMs: 12, dampAlpha: 0.42, seed: 350377, earlyGain: 0.85 },
+    plate_clean: { seconds: 1.15, rt60: 1.08, preDelayMs: 18, dampAlpha: 0.30, seed: 104729, earlyGain: 0.70 },
+    hall_atmospheric: { seconds: 1.95, rt60: 1.85, preDelayMs: 28, dampAlpha: 0.22, seed: 224737, earlyGain: 0.62 },
+    room_punchy: { seconds: 0.72, rt60: 0.65, preDelayMs: 10, dampAlpha: 0.42, seed: 350377, earlyGain: 0.82 },
   };
   const cfg = specs[presetName] || specs.plate_clean;
   const total = Math.floor(cfg.seconds * sr);

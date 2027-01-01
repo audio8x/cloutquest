@@ -132,8 +132,20 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
 
   // ---- 7-STEP AI SONG CREATOR STATE ----
   const [wizardStep, setWizardStep] = useState<1 | 2 | 3 | 4 | 5 | 6 | 7>(1);
-  const [songTitle, setSongTitle] = useState('');
-  const [lyrics, setLyrics] = useState('');
+  const [songTitle, setSongTitle] = useState(() => {
+    try {
+      return window.localStorage.getItem('clout_records_draft_title') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [lyrics, setLyrics] = useState(() => {
+    try {
+      return window.localStorage.getItem('clout_records_draft_lyrics') || '';
+    } catch {
+      return '';
+    }
+  });
   const [genre, setGenre] = useState<MusicGenre>('Melodic rap');
   const [mood, setMood] = useState<SongMood>('Hype & Triumphant');
   const [bpm, setBpm] = useState<number>(138);
@@ -142,7 +154,7 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
   const [autoDetectKey, setAutoDetectKey] = useState<boolean>(true);
   const [vocalStyle, setVocalStyle] = useState<VocalStyle>('Melodic Flow');
   const [presetId, setPresetId] = useState<VocalPresetId>('melodic_rap');
-  const [generationMode, setGenerationMode] = useState<GenerationMode>('fast_single');
+  const [generationMode, setGenerationMode] = useState<GenerationMode>('studio_triple');
   const [fx, setFx] = useState<VocalFxSettings>(() => ({
     ...cloneFxDefaults('melodic_rap'),
     vocalEnergy: 74,
@@ -352,10 +364,29 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
     }
   };
 
+  // Persist title & lyrics drafts so mobile tab refreshes never lose lyrics
+  useEffect(() => {
+    try {
+      if (songTitle) window.localStorage.setItem('clout_records_draft_title', songTitle);
+      else window.localStorage.removeItem('clout_records_draft_title');
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [songTitle]);
+
+  useEffect(() => {
+    try {
+      if (lyrics) window.localStorage.setItem('clout_records_draft_lyrics', lyrics);
+      else window.localStorage.removeItem('clout_records_draft_lyrics');
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [lyrics]);
+
   // Bounded short-lived long-poll loop (?wait=12&since=<seq>):
   // - Never keeps one single HTTP request open across the entire generation
   // - Streams live AI vocal line updates & real FFmpeg mastering progress smoothly
-  // - Keeps Cloud Run Starter Tier's 1.0 vCPU unthrottled while watching!
+  // - Survives mobile screen lock / app switching via visibilitychange auto-recovery
   useEffect(() => {
     if (
       !activeJob ||
@@ -377,6 +408,28 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
     let consecutiveErrors = 0;
     let cancelled = false;
     let lastSeq = Number(activeJob.progressSeq || 0);
+    let wakeSleep: (() => void) | null = null;
+
+    const sleepInterruptible = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const timer = window.setTimeout(() => {
+          wakeSleep = null;
+          resolve();
+        }, ms);
+        wakeSleep = () => {
+          window.clearTimeout(timer);
+          wakeSleep = null;
+          resolve();
+        };
+      });
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        consecutiveErrors = 0;
+        wakeSleep?.();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     const runLongPollLoop = async () => {
       while (!cancelled) {
@@ -394,7 +447,12 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
             }
             if (res.job.status === 'completed' && res.job.song) {
               window.localStorage.removeItem('clout_records_active_job_id');
-              onNotify(`3 genuinely distinct mastered versions of "${res.job.song.title}" are ready to play & download!`);
+              const count = res.job.song.versions?.length || 1;
+              onNotify(
+                count === 1
+                  ? `Your mastered song "${res.job.song.title}" is ready to play & download!`
+                  : `${count} genuinely distinct mastered versions of "${res.job.song.title}" are ready to play & download!`
+              );
               void refreshAllData();
               return;
             }
@@ -411,27 +469,43 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
             }
           }
           // Brief 120ms yield between bounded long-poll cycles
-          await new Promise((r) => window.setTimeout(r, 120));
+          await sleepInterruptible(120);
         } catch (err) {
           if (cancelled) return;
-          consecutiveErrors += 1;
           const msg = err instanceof Error ? err.message : 'Lost connection to audio mastering server.';
-          if (consecutiveErrors >= 5 || msg.toLowerCase().includes('not found')) {
+          const lowerMsg = msg.toLowerCase();
+          const isFatalLookup = lowerMsg.includes('not found') || lowerMsg.includes('unauthorized') || lowerMsg.includes('401');
+
+          // On mobile browsers, backgrounding/locking suspends fetches — do not fail the job while hidden!
+          if (!isFatalLookup && document.visibilityState === 'hidden') {
+            await sleepInterruptible(2500);
+            continue;
+          }
+
+          consecutiveErrors += 1;
+          if (isFatalLookup || consecutiveErrors >= 12) {
             setActiveJob((prev) =>
               prev
                 ? {
                     ...prev,
                     status: 'failed',
                     stage: 'failed',
-                    error: `${msg} Tap Retry Mastering / Resume to continue from saved progress.`,
-                    message: `${msg} Tap Retry Mastering / Resume to continue from saved progress.`,
+                    error: `${msg} Your uploaded vocal, lyrics, and beat are preserved — tap Retry or Resume.`,
+                    message: `${msg} Your uploaded vocal, lyrics, and beat are preserved — tap Retry or Resume.`,
                   }
                 : null
             );
             onNotify(msg, true);
             return;
           }
-          await new Promise((r) => window.setTimeout(r, 1500));
+          if (consecutiveErrors === 2) {
+            setActiveJob((prev) =>
+              prev && (prev.status === 'queued' || prev.status === 'running')
+                ? { ...prev, message: `Reconnecting to background generation job (${consecutiveErrors}/12)...` }
+                : prev
+            );
+          }
+          await sleepInterruptible(Math.min(4000, 1400 + consecutiveErrors * 300));
         }
       }
     };
@@ -439,6 +513,8 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
     void runLongPollLoop();
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      wakeSleep?.();
     };
   }, [activeJob?.jobId, activeJob?.status, refreshAllData]);
 
@@ -850,7 +926,7 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
               <span className="cq-pill blue">
                 <Sparkles size={12} />{' '}
                 {providerStatus?.aiVocalGeneration?.available
-                  ? `AI Vocal Engine Ready (Kokoro-82M + OpenVoice v2 + PyWORLD 48kHz)`
+                  ? `AI Vocal Engine Ready (Kokoro-82M + OpenVoice v2 FP32 + TD-PSOLA Auto-Tune)`
                   : 'AI Vocal Worker Not Connected'}
               </span>
               {wallet && (
@@ -1473,24 +1549,26 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                 })}
               </div>
 
-              {/* All Required Studio Controls + Pro Mix Sliders */}
+              {/* All Required Studio Controls + Pro Auto-Tune & Mix Sliders */}
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(195px, 1fr))', gap: 12 }}>
                 {[
-                  { label: `Auto-Tune Intensity (${fx.autotuneIntensity}%)`, key: 'autotuneIntensity' as const, min: 0, max: 100, step: 1, def: 78 },
+                  { label: `Auto-Tune Strength (${fx.autotuneIntensity}%)`, key: 'autotuneIntensity' as const, min: 0, max: 100, step: 1, def: 84 },
+                  { label: `Retune Speed (${fx.retuneSpeedMs} ms)`, key: 'retuneSpeedMs' as const, min: 2, max: 120, step: 1, def: 12 },
+                  { label: `Humanize / Vibrato (${fx.humanize ?? 34}%)`, key: 'humanize' as const, min: 0, max: 100, step: 1, def: 34 },
                   { label: `Vocal Energy (${fx.vocalEnergy ?? 74}%)`, key: 'vocalEnergy' as const, min: 0, max: 100, step: 1, def: 74 },
                   { label: `Melody Complexity (${fx.melodyComplexity ?? 68}%)`, key: 'melodyComplexity' as const, min: 0, max: 100, step: 1, def: 68 },
                   { label: `Vocal Clarity (${fx.vocalClarity ?? 78}%)`, key: 'vocalClarity' as const, min: 0, max: 100, step: 1, def: 78 },
                   { label: `Harmony Intensity (${fx.harmonyIntensity ?? fx.harmoniesMix}%)`, key: 'harmonyIntensity' as const, min: 0, max: 100, step: 1, def: 48 },
-                  { label: `Reverb (${fx.reverbMix}%)`, key: 'reverbMix' as const, min: 0, max: 100, step: 1, def: 36 },
+                  { label: `Vocal Doubling (${fx.vocalDoubling}%)`, key: 'vocalDoubling' as const, min: 0, max: 100, step: 1, def: 44 },
+                  { label: `Reverb (${fx.reverbMix}%)`, key: 'reverbMix' as const, min: 0, max: 100, step: 1, def: 32 },
                   { label: `Delay (${fx.delayMix}%)`, key: 'delayMix' as const, min: 0, max: 100, step: 1, def: 26 },
                   { label: `Vocal Volume (${fx.vocalVolume ?? 100}%)`, key: 'vocalVolume' as const, min: 25, max: 150, step: 1, def: 100 },
                   { label: `Instrumental Volume (${fx.instrumentalVolume ?? 100}%)`, key: 'instrumentalVolume' as const, min: 25, max: 150, step: 1, def: 100 },
-                  { label: `Noise Reduction (${fx.noiseReduction}%)`, key: 'noiseReduction' as const, min: 0, max: 100, step: 1, def: 64 },
                   { label: `Compression (${fx.compression}%)`, key: 'compression' as const, min: 0, max: 100, step: 1, def: 72 },
                   { label: `De-Esser (${fx.deEsser}%)`, key: 'deEsser' as const, min: 0, max: 100, step: 1, def: 58 },
                   { label: `EQ Low (${fx.eqLowDb > 0 ? '+' : ''}${fx.eqLowDb} dB)`, key: 'eqLowDb' as const, min: -6, max: 6, step: 0.5, def: 0 },
-                  { label: `EQ Mid (${fx.eqMidDb > 0 ? '+' : ''}${fx.eqMidDb} dB)`, key: 'eqMidDb' as const, min: -6, max: 6, step: 0.5, def: 2 },
-                  { label: `EQ High / Air (${fx.eqHighDb > 0 ? '+' : ''}${fx.eqHighDb} dB)`, key: 'eqHighDb' as const, min: -6, max: 6, step: 0.5, def: 3 },
+                  { label: `EQ Mid (${fx.eqMidDb > 0 ? '+' : ''}${fx.eqMidDb} dB)`, key: 'eqMidDb' as const, min: -6, max: 6, step: 0.5, def: 1.5 },
+                  { label: `EQ High / Air (${fx.eqHighDb > 0 ? '+' : ''}${fx.eqHighDb} dB)`, key: 'eqHighDb' as const, min: -6, max: 6, step: 0.5, def: 2.5 },
                 ].map((ctrl) => (
                   <label key={ctrl.key} style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
                     <span>{ctrl.label}</span>
@@ -1710,6 +1788,29 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                         <div key={i}>• {line}</div>
                       ))}
                     </div>
+                    {(isError || isCancelled) && (vocalBlob || lyrics.trim().length > 0 || customBeatBlob) && (
+                      <div
+                        style={{
+                          marginTop: 10,
+                          padding: '8px 11px',
+                          borderRadius: 9,
+                          background: 'rgba(34,197,94,0.09)',
+                          border: '1px solid rgba(34,197,94,0.32)',
+                          fontSize: '0.75rem',
+                          color: '#86efac',
+                        }}
+                      >
+                        Preserved safely:{' '}
+                        {[
+                          vocalBlob ? `Voice (${vocalName || 'recording'})` : null,
+                          lyrics.trim() ? `Lyrics (${lyrics.trim().split(/\s+/).length} words)` : null,
+                          customBeatBlob ? `Beat (${customBeatName || 'custom'})` : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' • ')}
+                        . Failed generations never charge credits.
+                      </div>
+                    )}
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12 }}>
                       {isActive && (
                         <button type="button" className="btn-danger" onClick={() => void handleCancelGeneration()}>
@@ -1737,7 +1838,10 @@ export const CloutRecordsHub: React.FC<CloutRecordsHubProps> = ({
                             {activeJob.canRetryMastering || activeJob.canResume ? 'Start Fresh Generation' : 'Retry Generation'}
                           </button>
                           <button type="button" className="btn-ghost" onClick={() => setWizardStep(5)}>
-                            Back to Vocals
+                            Back to Vocals &amp; Beat
+                          </button>
+                          <button type="button" className="btn-ghost" onClick={() => setWizardStep(2)}>
+                            Edit Lyrics
                           </button>
                         </>
                       )}

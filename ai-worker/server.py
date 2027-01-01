@@ -65,7 +65,9 @@ _whisper_model: Any = None
 _jobs_lock = threading.Lock()
 _jobs: dict[str, dict[str, Any]] = {}
 _voice_cache_lock = threading.Lock()
-_voice_profile_cache: dict[str, Any] = {}  # profile_id -> VoiceReferenceProfile (max 16 entries)
+_voice_profile_cache: dict[str, Any] = {}  # profile_id -> VoiceReferenceProfile (max 16 entries in RAM)
+_VOICE_CACHE_DIR = JOBS_ROOT_DIR / "_voice_cache"
+_VOICE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clout-ai-job")
 
 
@@ -75,11 +77,75 @@ def _compute_profile_id(raw_bytes: bytes) -> str:
     return f"vp_{hashlib.sha256(raw_bytes).hexdigest()[:24]}"
 
 
+def _disk_cache_path(profile_id: str) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "", profile_id)[:40]
+    return _VOICE_CACHE_DIR / f"{safe}.pt"
+
+
+def _load_voice_profile_from_disk(profile_id: str):
+    p = _disk_cache_path(profile_id)
+    if not p.exists():
+        return None
+    try:
+        data = torch.load(str(p), map_location=torch.device(DEVICE), weights_only=False)
+        if isinstance(data, dict) and "speaker_embedding" in data:
+            from vocal_composer import VoiceReferenceProfile
+
+            return VoiceReferenceProfile(
+                median_f0_hz=float(data["median_f0_hz"]),
+                min_f0_hz=float(data["min_f0_hz"]),
+                max_f0_hz=float(data["max_f0_hz"]),
+                spectral_centroid_hz=float(data["spectral_centroid_hz"]),
+                register_label=str(data["register_label"]),
+                base_voice_pool=list(data["base_voice_pool"]),
+                duration_sec=float(data["duration_sec"]),
+                speaker_embedding=data["speaker_embedding"].to(DEVICE) if hasattr(data["speaker_embedding"], "to") else data["speaker_embedding"],
+                profile_id=profile_id,
+            )
+    except Exception:
+        pass
+    return None
+
+
+def _save_voice_profile_to_disk(profile_id: str, vp: Any) -> None:
+    try:
+        p = _disk_cache_path(profile_id)
+        payload = {
+            "median_f0_hz": vp.median_f0_hz,
+            "min_f0_hz": vp.min_f0_hz,
+            "max_f0_hz": vp.max_f0_hz,
+            "spectral_centroid_hz": vp.spectral_centroid_hz,
+            "register_label": vp.register_label,
+            "base_voice_pool": vp.base_voice_pool,
+            "duration_sec": vp.duration_sec,
+            "speaker_embedding": vp.speaker_embedding.cpu() if hasattr(vp.speaker_embedding, "cpu") else vp.speaker_embedding,
+        }
+        tmp = p.with_suffix(".pt.tmp")
+        torch.save(payload, str(tmp))
+        os.replace(tmp, p)
+        # Keep bounded disk cache (max 24 voice profiles)
+        files = sorted(_VOICE_CACHE_DIR.glob("*.pt"), key=lambda f: f.stat().st_mtime, reverse=True)
+        for stale in files[24:]:
+            stale.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def _get_cached_voice_profile_by_id(profile_id: Optional[str]):
     if not profile_id:
         return None
     with _voice_cache_lock:
-        return _voice_profile_cache.get(profile_id)
+        cached = _voice_profile_cache.get(profile_id)
+        if cached is not None:
+            return cached
+    disk_vp = _load_voice_profile_from_disk(profile_id)
+    if disk_vp is not None:
+        with _voice_cache_lock:
+            if len(_voice_profile_cache) >= 16:
+                _voice_profile_cache.pop(next(iter(_voice_profile_cache)))
+            _voice_profile_cache[profile_id] = disk_vp
+        return disk_vp
+    return None
 
 
 def _get_cached_voice_profile(engine: CloutAiVocalEngine, ref_path: str, known_profile_id: Optional[str] = None):
@@ -90,16 +156,16 @@ def _get_cached_voice_profile(engine: CloutAiVocalEngine, ref_path: str, known_p
 
     raw = Path(ref_path).read_bytes()
     pid = known_profile_id or _compute_profile_id(raw)
-    with _voice_cache_lock:
-        cached = _voice_profile_cache.get(pid)
-        if cached is not None:
-            return cached, True
+    cached = _get_cached_voice_profile_by_id(pid)
+    if cached is not None:
+        return cached, True
 
     vp = engine.analyze_voice_reference(ref_path, profile_id=pid)
     with _voice_cache_lock:
         if len(_voice_profile_cache) >= 16:
             _voice_profile_cache.pop(next(iter(_voice_profile_cache)))
         _voice_profile_cache[pid] = vp
+    _save_voice_profile_to_disk(pid, vp)
     return vp, False
 
 
@@ -170,6 +236,9 @@ class GenerateVocalsRequest(BaseModel):
     musicalScale: str = "minor"
     firstBeatSec: float = 0.0
     genre: str = "Melodic rap"
+    presetId: Optional[str] = None
+    vocalStyle: Optional[str] = None
+    mood: Optional[str] = None
     versionIndices: list[int] = Field(default_factory=lambda: [1, 2, 3])
     outputDir: str
     seed: str = "clout"
@@ -189,6 +258,9 @@ class RemoteJobRequest(BaseModel):
     musicalScale: str = "minor"
     firstBeatSec: float = 0.0
     genre: str = "Melodic rap"
+    presetId: Optional[str] = None
+    vocalStyle: Optional[str] = None
+    mood: Optional[str] = None
     versionIndices: list[int] = Field(default_factory=lambda: [1, 2, 3])
     seed: str = "clout"
     voiceConsentGranted: bool = False
@@ -255,7 +327,7 @@ def _build_health_payload() -> dict[str, Any]:
         "ready": ready,
         "service": "clout-city-records-ai-vocal-worker",
         "protocolVersion": 2,
-        "workerOptimizationVersion": "2.2-int8-multicore",
+        "workerOptimizationVersion": "3.0-tdpsola-presets-fp32vc",
         "remoteAsyncSupported": True,
         "voiceProfileCachingSupported": True,
         "authRequired": bool(_get_expected_token()),
@@ -270,8 +342,8 @@ def _build_health_payload() -> dict[str, Any]:
         "acestepConfigured": bool(os.environ.get("ACESTEP_API_URL", "").strip()),
         "models": {
             "lyricVocalGenerator": f"Kokoro-82M v1.0 {'INT8 ' if kokoro_q else ''}ONNX (Apache 2.0)",
-            "voiceCloning": f"OpenVoice v2 ToneColorConverter {'INT8 ' if ov_q else ''}(MIT)",
-            "singingVocoder": "PyWORLD 22.05kHz Multi-Core Singing Vocoder (MIT)",
+            "voiceCloning": "OpenVoice v2 ToneColorConverter FP32 (MIT)",
+            "singingVocoder": "Formant-Preserving Glottal TD-PSOLA Musical Auto-Tune (MIT)",
             "optionalGpuSinging": "ACE-Step 1.5 (MIT) via ACESTEP_API_URL",
         },
         "error": err,
@@ -392,6 +464,9 @@ def _execute_remote_job(
                     output_dir=v_out_dir,
                     seed_str=req.seed,
                     max_duration_sec=req.maxDurationSec,
+                    preset_id=req.presetId,
+                    vocal_style=req.vocalStyle,
+                    mood=req.mood,
                     on_line_progress=on_line,
                     should_cancel=is_cancelled,
                 )
@@ -430,6 +505,8 @@ def _execute_remote_job(
                 versions_out.append(public_ver)
 
                 gc.collect()
+                if DEVICE == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
                 update(
                     progress=min(98, 20 + int(((idx + 1) / total_v) * 76)),
                     completedVersions=len(versions_out),
@@ -616,6 +693,9 @@ def generate_vocals(req: GenerateVocalsRequest):
                     output_dir=v_out_dir,
                     seed_str=req.seed,
                     max_duration_sec=req.maxDurationSec,
+                    preset_id=req.presetId,
+                    vocal_style=req.vocalStyle,
+                    mood=req.mood,
                 )
                 versions.append(res)
 

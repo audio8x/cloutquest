@@ -18,9 +18,9 @@ Self-hosted, commercially-permitted open-source AI vocal generation engine for C
 ## Models & Licenses
 | Component | Model / Library | License | Disk Size |
 |---|---|---|---|
-| Lyric-to-Vocal Neural Synthesis | **Kokoro-82M v1.0 ONNX** | Apache 2.0 | 338 MB (`311 MB` model + `27 MB` voices) |
-| Voice Reference Tone Cloning | **OpenVoice v2 ToneColorConverter** | MIT | 126 MB |
-| 48 kHz Singing Pitch & Harmony Vocoder | **PyWORLD** | MIT | < 5 MB |
+| Lyric-to-Vocal Neural Synthesis | **Kokoro-82M v1.0 INT8 ONNX** | Apache 2.0 | 121 MB (`92 MB` INT8 model + `28 MB` voices) |
+| Voice Reference Tone Cloning | **OpenVoice v2 ToneColorConverter FP32** | MIT | 131 MB |
+| Singing Pitch & Musical Auto-Tune | **Formant-Preserving Glottal TD-PSOLA + PyWORLD F0** | MIT | < 5 MB |
 | Lyric Verification ASR | **faster-whisper (`tiny.en`)** | MIT | ~75 MB (lazy-loaded on `/verify-lyrics` only) |
 
 ## Measured Resources (2 CPU threads)
