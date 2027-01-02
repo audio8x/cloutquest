@@ -3,8 +3,16 @@ name: Deploy AI Vocal Worker to Modal (Free $30/mo Tier)
 on:
   workflow_dispatch:
     inputs:
+      action:
+        description: "Action: deploy (deploy worker to Modal) or diagnose (inspect workspace status, apps, and billing/credits)"
+        required: true
+        default: "deploy"
+        type: choice
+        options:
+          - deploy
+          - diagnose
       compute_mode:
-        description: "Compute mode: T4 (NVIDIA T4 16GB GPU, fastest ~12-20s), L4 (NVIDIA L4 24GB GPU), or cpu (4 vCPU / 4 GiB RAM)"
+        description: "Compute mode: T4 (NVIDIA T4 16GB GPU, fastest ~12-20s), L4 (NVIDIA L4 24GB GPU), or cpu (2 vCPU / 4 GiB RAM)"
         required: true
         default: "T4"
         type: choice
@@ -38,7 +46,28 @@ jobs:
             exit 1
           fi
 
+      - name: Inspect Modal Workspace Status & Billing Credits
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: |
+          export MODAL_TOKEN_ID="$(printf '%s' "$MODAL_TOKEN_ID" | tr -d ' \t\r\n"'\''')"
+          export MODAL_TOKEN_SECRET="$(printf '%s' "$MODAL_TOKEN_SECRET" | tr -d ' \t\r\n"'\''')"
+          echo "=== modal --version ==="
+          modal --version || true
+          echo "=== modal profile list ==="
+          modal profile list || true
+          echo "=== modal app list ==="
+          modal app list || true
+          echo "=== modal billing summary (last month) ==="
+          modal billing summary --for "last month" --json || modal billing summary --for "last month" || true
+          echo "=== modal billing summary (this month) ==="
+          modal billing summary --for "this month" --json || modal billing summary --for "this month" || true
+          echo "=== modal billing report (last week) ==="
+          modal billing report --for "last week" --show-resources || true
+
       - name: Deploy Clout City Records AI Vocal Worker to Modal
+        if: ${{ inputs.action != 'diagnose' }}
         id: deploy
         env:
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
@@ -53,8 +82,8 @@ jobs:
           DEPLOY_RC=${PIPESTATUS[0]}
           set -e
           if [ "$DEPLOY_RC" -ne 0 ]; then
-            if grep -qiE "workspace.*disabled|billing|suspended|unauthenticated" modal_deploy.log; then
-              echo "::error::Modal rejected deployment because your Modal workspace is disabled, out of credits, or needs token refresh at https://modal.com/settings."
+            if grep -qiE "workspace.*disabled|spend limit|billing|suspended|unauthenticated" modal_deploy.log; then
+              echo "::error::Modal rejected deployment because your Modal workspace is disabled, exceeded its spend limit, or needs token refresh at https://modal.com/settings."
             fi
             exit "$DEPLOY_RC"
           fi
